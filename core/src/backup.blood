@@ -37,14 +37,68 @@ priv fn io_err(path: str, err: std.sys.IoError) -> CoreError {
     CoreError.Io { path: path.clone(), detail: "$err" }
 }
 
-/// Executes `plan`: checks VDJ is closed, stages & XML-validates every edit in memory first,
-/// writes timestamped originals + `manifest.json`, then atomically replaces each target file.
-pub fn apply_plan(
+/// Phases executed during an incremental backup-and-clean operation.
+@derive(Copy, Eq, Show)
+pub enum CleanPhase {
+    StageDbs
+    StageLists
+    CreateBackupDir
+    WriteBackups
+    WriteManifest
+    ApplyWrites
+    Done
+}
+
+priv struct PendingDbRewrite {
+    path: str
+    songs: Vec<SongRecord>
+    actions: Vec<SongAction>
+    removed_count: u64
+    tombstoned_count: u64
+}
+
+priv struct PendingListRewrite {
+    path: str
+    kind: SourceKind
+    entries: Vec<ListEntryRef>
+    remove_flags: Vec<bool>
+    removed_count: u64
+}
+
+/// Incremental backup-and-clean state that stages and validates every file before writing anything to disk.
+pub struct CleanSession {
+    pub phase: CleanPhase
+    pub done: bool = false
+    pub current_detail: str = "Preparing backup and cleanup..."
+    priv version: str
+    priv primary_home: str
+    priv db_removed: u64
+    priv db_tombstoned: u64
+    priv list_removed: u64
+    priv history_removed: u64
+    priv db_jobs: Vec<PendingDbRewrite>
+    priv list_jobs: Vec<PendingListRewrite>
+    priv db_cursor: u64 = 0u64
+    priv list_cursor: u64 = 0u64
+    priv backup_cursor: u64 = 0u64
+    priv apply_cursor: u64 = 0u64
+    priv next_idx: u64 = 1u64
+    priv staged: Vec<StagedWrite> = []
+    priv manifest_entries: Vec<BackupEntry> = []
+    priv backup_dir: str = ""
+    priv backup_rfc: str = ""
+    priv created_unix_s: i64 = 0i64
+    priv modified: u64 = 0u64
+    priv result: Option<CleanResult> = .None
+}
+
+/// Validates preconditions and creates an incremental `CleanSession` from `report` and `plan`.
+pub fn CleanSession.start(
     report: ScanReport,
     plan: CleanPlan,
     version: str,
     allow_while_running: bool,
-) -> CleanResult needs { std.sys.Fs, std.sys.Clock, PlatformProbe } fails { CoreError } {
+) -> CleanSession needs { PlatformProbe } fails { CoreError } {
     if !allow_while_running && PlatformProbe.is_vdj_running() {
         fail CoreError.VdjRunning
     }
@@ -52,10 +106,7 @@ pub fn apply_plan(
         fail CoreError.NoFilesSelected
     }
 
-    let staged: Vec<StagedWrite> = []
-    let next_idx: u64 = 1u64
-
-    // Stage and validate all database.xml rewrites before touching disk.
+    let db_jobs: Vec<PendingDbRewrite> = []
     for db_idx in 0..report.db_files.len() {
         let db_songs: Vec<SongRecord> = []
         let db_acts: Vec<SongAction> = []
@@ -73,26 +124,16 @@ pub fn apply_plan(
             db_acts.push(act)
         }
         if rem == 0u64 && tomb == 0u64 { continue }
-        let db_path = report.db_files[db_idx].path.clone()
-        let raw = try {
-            std.sys.Fs.read(db_path)?
-        } catch {
-            e => fail io_err(db_path, e),
-        }
-        let rewritten = rewrite_database_xml(raw.view_of(), db_songs.view_of(), db_acts.view_of(), db_path)?
-        let rel = join_path("files", safe_backup_leaf(next_idx, db_path))
-        next_idx += 1u64
-        staged.push(StagedWrite {
-            original_path: move db_path,
-            backup_rel_path: move rel,
-            original_bytes: move raw,
-            new_bytes: move rewritten,
+        db_jobs.push(PendingDbRewrite {
+            path: report.db_files[db_idx].path.clone(),
+            songs: move db_songs,
+            actions: move db_acts,
             removed_count: rem,
             tombstoned_count: tomb,
         })
     }
 
-    // Stage and validate all .vdjfolder and .m3u rewrites before touching disk.
+    let list_jobs: Vec<PendingListRewrite> = []
     for f_idx in 0..report.list_files.len() {
         let f_entries: Vec<ListEntryRef> = []
         let f_remove: Vec<bool> = []
@@ -105,99 +146,356 @@ pub fn apply_plan(
             f_remove.push(rm)
         }
         if rem == 0u64 { continue }
-        let f_path = report.list_files[f_idx].path.clone()
-        let raw = try {
-            std.sys.Fs.read(f_path)?
-        } catch {
-            e => fail io_err(f_path, e),
-        }
-        let rewritten = match report.list_files[f_idx].kind {
-            .VdjFolder => rewrite_vdjfolder(raw.view_of(), f_entries.view_of(), f_remove.view_of(), f_path)?,
-            .PlaylistM3u | .HistoryM3u => rewrite_m3u(raw.view_of(), f_entries.view_of(), f_remove.view_of()),
-            .MainDb | .DriveDb => continue,
-        }
-        let rel = join_path("files", safe_backup_leaf(next_idx, f_path))
-        next_idx += 1u64
-        staged.push(StagedWrite {
-            original_path: move f_path,
-            backup_rel_path: move rel,
-            original_bytes: move raw,
-            new_bytes: move rewritten,
+        let kind = report.list_files[f_idx].kind
+        if kind is .MainDb || kind is .DriveDb { continue }
+        list_jobs.push(PendingListRewrite {
+            path: report.list_files[f_idx].path.clone(),
+            kind,
+            entries: move f_entries,
+            remove_flags: move f_remove,
             removed_count: rem,
-            tombstoned_count: 0u64,
         })
     }
 
-    if staged.len() == 0u64 {
+    if db_jobs.len() == 0u64 && list_jobs.len() == 0u64 {
         fail CoreError.NoFilesSelected
     }
-
-    let now = std.sys.Clock.wall()
-    let rfc = std.time.format_rfc3339(now)
-    let stamp = sanitize_timestamp(rfc)
-    let root = backup_root_for(report.primary_home)
-    let backup_dir = join_path(root, "backup-$stamp")
-    let files_dir = join_path(backup_dir, "files")
-    try {
-        std.sys.Fs.make_dir_all(files_dir)?
-    } catch {
-        e => fail io_err(files_dir, e),
+    let start_phase: CleanPhase = if db_jobs.len() > 0u64 { .StageDbs } else { .StageLists }
+    let detail = if start_phase is .StageDbs {
+        "Validating database 0/${db_jobs.len()}..."
+    } else {
+        "Validating playlist & history 0/${list_jobs.len()}..."
     }
-
-    let manifest_entries: Vec<BackupEntry> = []
-    for item in staged {
-        let bpath = join_path(backup_dir, item.backup_rel_path)
-        try {
-            std.sys.Fs.write_atomic(bpath, item.original_bytes.view_of())?
-        } catch {
-            e => fail io_err(bpath, e),
-        }
-        manifest_entries.push(BackupEntry {
-            original_path: item.original_path.clone(),
-            backup_rel_path: item.backup_rel_path.clone(),
-            original_size: item.original_bytes.len(),
-            removed_count: item.removed_count,
-            tombstoned_count: item.tombstoned_count,
-        })
-    }
-
-    let created_unix_s = now.ns / 1_000_000_000i64
-    let manifest = BackupManifest {
+    CleanSession {
+        phase: start_phase,
+        current_detail: move detail,
         version: version.clone(),
-        timestamp: move rfc,
-        created_unix_s,
+        primary_home: report.primary_home.clone(),
         db_removed: plan.db_remove_count,
         db_tombstoned: plan.db_tombstone_count,
         list_removed: plan.list_remove_count,
         history_removed: plan.history_remove_count,
-        files: move manifest_entries,
+        db_jobs,
+        list_jobs,
     }
-    let manifest_json = std.json.encode(manifest)
-    let manifest_path = join_path(backup_dir, "manifest.json")
-    try {
-        std.sys.Fs.write_atomic(manifest_path, manifest_json)?
-    } catch {
-        e => fail io_err(manifest_path, e),
-    }
+}
 
-    let modified: u64 = 0u64
-    for item in staged {
-        try {
-            std.sys.Fs.write_atomic(item.original_path, item.new_bytes.view_of())?
-        } catch {
-            e => fail io_err(item.original_path, e),
+/// Advances the cleanup session by one step, returning `true` once all writes finish.
+pub fn CleanSession.step_once(mut s: CleanSession) -> bool needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    match s.phase {
+        .Done => true,
+        .StageDbs => {
+            let total = s.db_jobs.len()
+            if s.db_cursor >= total {
+                s.phase = .StageLists
+                s.current_detail = "Validating playlist & history (0/${s.list_jobs.len()})..."
+                return false
+            }
+            let idx = s.db_cursor
+            s.db_cursor += 1u64
+            let db_path = s.db_jobs[idx].path.clone()
+            s.current_detail = "Staging database ${s.db_cursor}/$total: ${file_name_of(db_path)}"
+            let raw = try {
+                std.sys.Fs.read(db_path)?
+            } catch {
+                e => fail io_err(db_path, e),
+            }
+            let rewritten = rewrite_database_xml(
+                raw.view_of(),
+                s.db_jobs[idx].songs.view_of(),
+                s.db_jobs[idx].actions.view_of(),
+                db_path,
+            )?
+            let rel = join_path("files", safe_backup_leaf(s.next_idx, db_path))
+            s.next_idx += 1u64
+            s.staged.push(StagedWrite {
+                original_path: move db_path,
+                backup_rel_path: move rel,
+                original_bytes: move raw,
+                new_bytes: move rewritten,
+                removed_count: s.db_jobs[idx].removed_count,
+                tombstoned_count: s.db_jobs[idx].tombstoned_count,
+            })
+            if s.db_cursor >= total {
+                s.phase = .StageLists
+                s.current_detail = "Validating playlist & history (0/${s.list_jobs.len()})..."
+            }
+            false
+        },
+        .StageLists => {
+            let total = s.list_jobs.len()
+            if s.list_cursor >= total {
+                if s.staged.len() == 0u64 {
+                    fail CoreError.NoFilesSelected
+                }
+                s.phase = .CreateBackupDir
+                s.current_detail = "Creating timestamped backup directory..."
+                return false
+            }
+            let idx = s.list_cursor
+            s.list_cursor += 1u64
+            let f_path = s.list_jobs[idx].path.clone()
+            s.current_detail = "Staging list/history ${s.list_cursor}/$total: ${file_name_of(f_path)}"
+            let raw = try {
+                std.sys.Fs.read(f_path)?
+            } catch {
+                e => fail io_err(f_path, e),
+            }
+            let kind = s.list_jobs[idx].kind
+            let rewritten = match kind {
+                .VdjFolder => rewrite_vdjfolder(
+                    raw.view_of(),
+                    s.list_jobs[idx].entries.view_of(),
+                    s.list_jobs[idx].remove_flags.view_of(),
+                    f_path,
+                )?,
+                .PlaylistM3u | .HistoryM3u => rewrite_m3u(
+                    raw.view_of(),
+                    s.list_jobs[idx].entries.view_of(),
+                    s.list_jobs[idx].remove_flags.view_of(),
+                ),
+                .MainDb | .DriveDb => return false,
+            }
+            let rel = join_path("files", safe_backup_leaf(s.next_idx, f_path))
+            s.next_idx += 1u64
+            s.staged.push(StagedWrite {
+                original_path: move f_path,
+                backup_rel_path: move rel,
+                original_bytes: move raw,
+                new_bytes: move rewritten,
+                removed_count: s.list_jobs[idx].removed_count,
+                tombstoned_count: 0u64,
+            })
+            if s.list_cursor >= total {
+                if s.staged.len() == 0u64 {
+                    fail CoreError.NoFilesSelected
+                }
+                s.phase = .CreateBackupDir
+                s.current_detail = "Creating timestamped backup directory..."
+            }
+            false
+        },
+        .CreateBackupDir => {
+            let now = std.sys.Clock.wall()
+            let rfc = std.time.format_rfc3339(now)
+            let stamp = sanitize_timestamp(rfc)
+            let root = backup_root_for(s.primary_home)
+            let backup_dir = join_path(root, "backup-$stamp")
+            let files_dir = join_path(backup_dir, "files")
+            try {
+                std.sys.Fs.make_dir_all(files_dir)?
+            } catch {
+                e => fail io_err(files_dir, e),
+            }
+            s.created_unix_s = now.ns / 1_000_000_000i64
+            s.backup_rfc = move rfc
+            s.backup_dir = move backup_dir
+            s.phase = .WriteBackups
+            s.current_detail = "Backing up original files (0/${s.staged.len()})..."
+            false
+        },
+        .WriteBackups => {
+            let total = s.staged.len()
+            if s.backup_cursor >= total {
+                s.phase = .WriteManifest
+                s.current_detail = "Writing backup manifest.json..."
+                return false
+            }
+            let idx = s.backup_cursor
+            s.backup_cursor += 1u64
+            let bpath = join_path(s.backup_dir, s.staged[idx].backup_rel_path)
+            s.current_detail = "Backing up ${s.backup_cursor}/$total: ${file_name_of(s.staged[idx].original_path)}"
+            try {
+                std.sys.Fs.write_atomic(bpath, s.staged[idx].original_bytes.view_of())?
+            } catch {
+                e => fail io_err(bpath, e),
+            }
+            s.manifest_entries.push(BackupEntry {
+                original_path: s.staged[idx].original_path.clone(),
+                backup_rel_path: s.staged[idx].backup_rel_path.clone(),
+                original_size: s.staged[idx].original_bytes.len(),
+                removed_count: s.staged[idx].removed_count,
+                tombstoned_count: s.staged[idx].tombstoned_count,
+            })
+            if s.backup_cursor >= total {
+                s.phase = .WriteManifest
+                s.current_detail = "Writing backup manifest.json..."
+            }
+            false
+        },
+        .WriteManifest => {
+            let entries = std.mem.replace(mut s.manifest_entries, [])
+            let rfc = std.mem.replace(mut s.backup_rfc, "")
+            let manifest = BackupManifest {
+                version: s.version.clone(),
+                timestamp: move rfc,
+                created_unix_s: s.created_unix_s,
+                db_removed: s.db_removed,
+                db_tombstoned: s.db_tombstoned,
+                list_removed: s.list_removed,
+                history_removed: s.history_removed,
+                files: move entries,
+            }
+            let manifest_json = std.json.encode(manifest)
+            let manifest_path = join_path(s.backup_dir, "manifest.json")
+            try {
+                std.sys.Fs.write_atomic(manifest_path, manifest_json)?
+            } catch {
+                e => fail io_err(manifest_path, e),
+            }
+            s.phase = .ApplyWrites
+            s.current_detail = "Applying cleaned files (0/${s.staged.len()})..."
+            false
+        },
+        .ApplyWrites => {
+            let total = s.staged.len()
+            if s.apply_cursor < total {
+                let idx = s.apply_cursor
+                s.apply_cursor += 1u64
+                s.current_detail = "Writing ${s.apply_cursor}/$total: ${file_name_of(s.staged[idx].original_path)}"
+                try {
+                    std.sys.Fs.write_atomic(s.staged[idx].original_path, s.staged[idx].new_bytes.view_of())?
+                } catch {
+                    e => fail io_err(s.staged[idx].original_path, e),
+                }
+                s.modified += 1u64
+            }
+            if s.apply_cursor >= total {
+                let done_dir = std.mem.replace(mut s.backup_dir, "")
+                s.staged = []
+                s.result = .Some(CleanResult {
+                    backup_dir: move done_dir,
+                    files_modified: s.modified,
+                    db_removed: s.db_removed,
+                    db_tombstoned: s.db_tombstoned,
+                    list_removed: s.list_removed,
+                    history_removed: s.history_removed,
+                })
+                s.phase = .Done
+                s.done = true
+                s.current_detail = "Cleanup complete."
+                true
+            } else {
+                false
+            }
+        },
+    }
+}
+
+/// Advances `CleanSession` up to `max_steps` or until `budget_ns` elapses.
+pub fn CleanSession.step_budgeted(
+    mut s: CleanSession,
+    max_steps: u64,
+    budget_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    if s.done {
+        return true
+    }
+    let start_ns = std.sys.Clock.now()
+    let finished = s.step_once()?
+    if finished {
+        return true
+    }
+    let steps: u64 = 1u64
+    while !s.done && steps < max_steps {
+        let now = std.sys.Clock.now()
+        if now >= start_ns && (now - start_ns) >= budget_ns {
+            break
         }
-        modified += 1u64
+        let _ = s.step_once()?
+        steps += 1u64
     }
+    s.done
+}
 
-    CleanResult {
-        backup_dir: move backup_dir,
-        files_modified: modified,
-        db_removed: plan.db_remove_count,
-        db_tombstoned: plan.db_tombstone_count,
-        list_removed: plan.list_remove_count,
-        history_removed: plan.history_remove_count,
+/// Returns a monotonic `WorkProgress` snapshot for the active cleanup phase.
+pub fn CleanSession.progress(s: CleanSession) -> WorkProgress {
+    match s.phase {
+        .StageDbs => {
+            let total = s.db_jobs.len()
+            let r = progress_ratio(s.db_cursor, total)
+            WorkProgress {
+                phase_label: "Staging DBs",
+                detail: s.current_detail.clone(),
+                current: s.db_cursor,
+                total,
+                fraction: 0.05 + 0.30 * r,
+            }
+        },
+        .StageLists => {
+            let total = s.list_jobs.len()
+            let r = progress_ratio(s.list_cursor, total)
+            WorkProgress {
+                phase_label: "Staging Lists",
+                detail: s.current_detail.clone(),
+                current: s.list_cursor,
+                total,
+                fraction: 0.35 + 0.25 * r,
+            }
+        },
+        .CreateBackupDir => WorkProgress {
+            phase_label: "Creating Backup",
+            detail: s.current_detail.clone(),
+            fraction: 0.60,
+        },
+        .WriteBackups => {
+            let total = s.staged.len()
+            let r = progress_ratio(s.backup_cursor, total)
+            WorkProgress {
+                phase_label: "Backing Up",
+                detail: s.current_detail.clone(),
+                current: s.backup_cursor,
+                total,
+                fraction: 0.62 + 0.18 * r,
+            }
+        },
+        .WriteManifest => WorkProgress {
+            phase_label: "Saving Manifest",
+            detail: s.current_detail.clone(),
+            fraction: 0.81,
+        },
+        .ApplyWrites => {
+            let total = s.staged.len()
+            let r = progress_ratio(s.apply_cursor, total)
+            WorkProgress {
+                phase_label: "Applying Edits",
+                detail: s.current_detail.clone(),
+                current: s.apply_cursor,
+                total,
+                fraction: 0.82 + 0.16 * r,
+            }
+        },
+        .Done => WorkProgress {
+            phase_label: "Complete",
+            detail: s.current_detail.clone(),
+            current: 1u64,
+            total: 1u64,
+            fraction: 1.0,
+        },
     }
+}
+
+/// Moves the completed `CleanResult` out of the session.
+pub fn CleanSession.take_result(mut s: CleanSession) -> Option<CleanResult> {
+    std.mem.replace(mut s.result, .None)
+}
+
+/// Executes `plan`: checks VDJ is closed, stages & XML-validates every edit in memory first,
+/// writes timestamped originals + `manifest.json`, then atomically replaces each target file.
+pub fn apply_plan(
+    report: ScanReport,
+    plan: CleanPlan,
+    version: str,
+    allow_while_running: bool,
+) -> CleanResult needs { std.sys.Fs, std.sys.Clock, PlatformProbe } fails { CoreError } {
+    let sess = CleanSession.start(report, plan, version, allow_while_running)?
+    while !sess.done {
+        let _ = sess.step_once()?
+    }
+    let .Some(res) = sess.take_result() else {
+        fail CoreError.NoFilesSelected
+    }
+    move res
 }
 
 /// Minimal metadata clone for passing per-file song spans to `rewrite_database_xml`.
@@ -277,56 +575,205 @@ pub fn list_backups(backup_root: str) -> Vec<BackupInfo> needs { std.sys.Fs } {
     out
 }
 
+/// Phases executed during an incremental backup restore operation.
+@derive(Copy, Eq, Show)
+pub enum RestorePhase {
+    ReadManifest
+    ReadPayloads
+    WriteRestores
+    Done
+}
+
+/// Incremental backup restore state verifying all payloads before overwriting destination files.
+pub struct RestoreSession {
+    pub phase: RestorePhase
+    pub done: bool = false
+    pub restored_count: u64 = 0u64
+    pub current_detail: str = "Reading backup manifest..."
+    priv backup_dir: str
+    priv entries: Vec<BackupEntry> = []
+    priv payloads: Vec<(str, Vec<u8>)> = []
+    priv read_cursor: u64 = 0u64
+    priv write_cursor: u64 = 0u64
+}
+
+/// Validates preconditions and creates an incremental `RestoreSession`.
+pub fn RestoreSession.start(
+    backup_dir: str,
+    allow_while_running: bool,
+) -> RestoreSession needs { PlatformProbe } fails { CoreError } {
+    if !allow_while_running && PlatformProbe.is_vdj_running() {
+        fail CoreError.VdjRunning
+    }
+    RestoreSession {
+        phase: .ReadManifest,
+        backup_dir: backup_dir.clone(),
+    }
+}
+
+/// Advances `RestoreSession` by one step, returning `true` once all files are restored.
+pub fn RestoreSession.step_once(mut s: RestoreSession) -> bool needs { std.sys.Fs } fails { CoreError } {
+    match s.phase {
+        .Done => true,
+        .ReadManifest => {
+            let manifest_path = join_path(s.backup_dir, "manifest.json")
+            let text = try {
+                std.sys.Fs.read_text(manifest_path)?
+            } catch {
+                std.sys.IoError { kind, path } => fail CoreError.BackupInvalid { path: s.backup_dir.clone(), detail: "I/O error ($kind) reading $path" },
+                std.Malformed { at } => fail CoreError.BackupInvalid { path: s.backup_dir.clone(), detail: "Invalid UTF-8 in manifest at byte $at" },
+            }
+            let manifest = try {
+                std.json.decode<BackupManifest>(text)?
+            } catch {
+                e => fail CoreError.BackupInvalid { path: s.backup_dir.clone(), detail: e.format() },
+            }
+            s.entries = std.mem.replace(mut manifest.files, [])
+            if s.entries.len() == 0u64 {
+                s.phase = .Done
+                s.done = true
+                s.current_detail = "Restore complete."
+                true
+            } else {
+                s.phase = .ReadPayloads
+                s.current_detail = "Verifying backup files (0/${s.entries.len()})..."
+                false
+            }
+        },
+        .ReadPayloads => {
+            let total = s.entries.len()
+            if s.read_cursor >= total {
+                s.phase = .WriteRestores
+                s.current_detail = "Restoring files (0/${s.payloads.len()})..."
+                return false
+            }
+            let idx = s.read_cursor
+            s.read_cursor += 1u64
+            let src = join_path(s.backup_dir, s.entries[idx].backup_rel_path)
+            s.current_detail = "Reading backup ${s.read_cursor}/$total: ${file_name_of(s.entries[idx].original_path)}"
+            let bytes = try {
+                std.sys.Fs.read(src)?
+            } catch {
+                e => fail CoreError.BackupInvalid { path: src.clone(), detail: "$e" },
+            }
+            s.payloads.push((s.entries[idx].original_path.clone(), move bytes))
+            if s.read_cursor >= total {
+                s.phase = .WriteRestores
+                s.current_detail = "Restoring files (0/${s.payloads.len()})..."
+            }
+            false
+        },
+        .WriteRestores => {
+            let total = s.payloads.len()
+            if s.write_cursor < total {
+                let idx = s.write_cursor
+                s.write_cursor += 1u64
+                let dest = s.payloads[idx].0.clone()
+                s.current_detail = "Restoring ${s.write_cursor}/$total: ${file_name_of(dest)}"
+                let pdir = parent_dir(dest)
+                if pdir != "" {
+                    try {
+                        std.sys.Fs.make_dir_all(pdir)?
+                    } catch {
+                        e => fail io_err(pdir, e),
+                    }
+                }
+                try {
+                    std.sys.Fs.write_atomic(dest, s.payloads[idx].1.view_of())?
+                } catch {
+                    e => fail io_err(dest, e),
+                }
+                s.restored_count += 1u64
+            }
+            if s.write_cursor >= total {
+                s.payloads = []
+                s.entries = []
+                s.phase = .Done
+                s.done = true
+                s.current_detail = "Restore complete."
+                true
+            } else {
+                false
+            }
+        },
+    }
+}
+
+/// Advances `RestoreSession` up to `max_steps` or until `budget_ns` elapses.
+pub fn RestoreSession.step_budgeted(
+    mut s: RestoreSession,
+    max_steps: u64,
+    budget_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    if s.done {
+        return true
+    }
+    let start_ns = std.sys.Clock.now()
+    let finished = s.step_once()?
+    if finished {
+        return true
+    }
+    let steps: u64 = 1u64
+    while !s.done && steps < max_steps {
+        let now = std.sys.Clock.now()
+        if now >= start_ns && (now - start_ns) >= budget_ns {
+            break
+        }
+        let _ = s.step_once()?
+        steps += 1u64
+    }
+    s.done
+}
+
+/// Returns a monotonic `WorkProgress` snapshot for the active restore phase.
+pub fn RestoreSession.progress(s: RestoreSession) -> WorkProgress {
+    match s.phase {
+        .ReadManifest => WorkProgress {
+            phase_label: "Reading Manifest",
+            detail: s.current_detail.clone(),
+            fraction: 0.08,
+        },
+        .ReadPayloads => {
+            let total = s.entries.len()
+            let r = progress_ratio(s.read_cursor, total)
+            WorkProgress {
+                phase_label: "Reading Backup",
+                detail: s.current_detail.clone(),
+                current: s.read_cursor,
+                total,
+                fraction: 0.15 + 0.40 * r,
+            }
+        },
+        .WriteRestores => {
+            let total = s.payloads.len()
+            let r = progress_ratio(s.write_cursor, total)
+            WorkProgress {
+                phase_label: "Restoring Files",
+                detail: s.current_detail.clone(),
+                current: s.write_cursor,
+                total,
+                fraction: 0.55 + 0.43 * r,
+            }
+        },
+        .Done => WorkProgress {
+            phase_label: "Complete",
+            detail: s.current_detail.clone(),
+            current: 1u64,
+            total: 1u64,
+            fraction: 1.0,
+        },
+    }
+}
+
 /// Atomically restores every file recorded in `backup_dir\manifest.json`.
 /// Verifies all backup payloads exist before overwriting any destination file.
 pub fn restore_backup(
     backup_dir: str,
     allow_while_running: bool,
 ) -> u64 needs { std.sys.Fs, PlatformProbe } fails { CoreError } {
-    if !allow_while_running && PlatformProbe.is_vdj_running() {
-        fail CoreError.VdjRunning
+    let sess = RestoreSession.start(backup_dir, allow_while_running)?
+    while !sess.done {
+        let _ = sess.step_once()?
     }
-    let manifest_path = join_path(backup_dir, "manifest.json")
-    let text = try {
-        std.sys.Fs.read_text(manifest_path)?
-    } catch {
-        std.sys.IoError { kind, path } => fail CoreError.BackupInvalid { path: backup_dir.clone(), detail: "I/O error ($kind) reading $path" },
-        std.Malformed { at } => fail CoreError.BackupInvalid { path: backup_dir.clone(), detail: "Invalid UTF-8 in manifest at byte $at" },
-    }
-    let manifest = try {
-        std.json.decode<BackupManifest>(text)?
-    } catch {
-        e => fail CoreError.BackupInvalid { path: backup_dir.clone(), detail: e.format() },
-    }
-
-    let payloads: Vec<(str, Vec<u8>)> = []
-    for entry in manifest.files {
-        let src = join_path(backup_dir, entry.backup_rel_path)
-        let bytes = try {
-            std.sys.Fs.read(src)?
-        } catch {
-            e => fail CoreError.BackupInvalid { path: src.clone(), detail: "$e" },
-        }
-        payloads.push((entry.original_path.clone(), move bytes))
-    }
-
-    let restored: u64 = 0u64
-    for i in 0..payloads.len() {
-        let dest = payloads[i].0.clone()
-        let pdir = parent_dir(dest)
-        if pdir != "" {
-            try {
-                std.sys.Fs.make_dir_all(pdir)?
-            } catch {
-                e => fail io_err(pdir, e),
-            }
-        }
-        try {
-            std.sys.Fs.write_atomic(dest, payloads[i].1.view_of())?
-        } catch {
-            e => fail io_err(dest, e),
-        }
-        restored += 1u64
-    }
-    restored
+    sess.restored_count
 }

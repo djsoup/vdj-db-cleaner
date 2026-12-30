@@ -264,3 +264,66 @@ test "settings save and load round-trip custom_dirs and excluded_dbs under MemFs
         assert vdj_core.format_byte_size(2u64 * 1024u64 * 1024u64 + 524288u64) == "2.5 MB"
     }
 }
+
+test "incremental AuditSession, CleanSession, and RestoreSession report monotonic progress" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Clock.Fixed, vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false) } {
+        put_file("/music/live.mp3", "audio")?
+        let db_orig = "<VirtualDJ_Database><Song FilePath=\"/music/live.mp3\" Flag=\"0\" /><Song FilePath=\"/music/gone.mp3\" Flag=\"16\" /></VirtualDJ_Database>"
+        let hist_orig = "#EXTM3U\n/music/gone.mp3\n/music/live.mp3\n"
+        put_file("/vdj/database.xml", db_orig)?
+        put_file("/vdj/History/2026-01-01.m3u", hist_orig)?
+
+        let dirs: Vec<str> = ["/vdj"]
+        let audit = vdj_core.AuditSession.start_explicit(dirs.view_of())
+        let init_p = audit.progress()
+        assert init_p.indeterminate
+        let prev_frac: f32 = init_p.fraction
+        let guard: u64 = 0u64
+        while !audit.done && guard < 40u64 {
+            let _ = audit.step_once()
+            let p = audit.progress()
+            assert p.fraction >= prev_frac
+            prev_frac = p.fraction
+            guard += 1u64
+        }
+        assert audit.done
+        assert audit.progress().fraction == 1.0
+        let report = audit.take_report()
+        assert report.missing_count == 1u64
+        assert report.dead_history_count == 1u64
+
+        let plan = vdj_core.build_plan(report, vdj_core.CleanupOptions.defaults(), Set.new<u64>(), Set.new<u64>())
+        let clean = vdj_core.CleanSession.start(report, plan, "0.1.0", false)?
+        prev_frac = clean.progress().fraction
+        guard = 0u64
+        while !clean.done && guard < 40u64 {
+            let _ = clean.step_once()?
+            let p = clean.progress()
+            assert p.fraction >= prev_frac
+            prev_frac = p.fraction
+            guard += 1u64
+        }
+        assert clean.done
+        assert clean.progress().fraction == 1.0
+        let .Some(res) = clean.take_result() else {
+            assert false
+            return
+        }
+        assert res.files_modified == 2u64
+
+        let restore = vdj_core.RestoreSession.start(res.backup_dir, false)?
+        prev_frac = restore.progress().fraction
+        guard = 0u64
+        while !restore.done && guard < 40u64 {
+            let _ = restore.step_once()?
+            let p = restore.progress()
+            assert p.fraction >= prev_frac
+            prev_frac = p.fraction
+            guard += 1u64
+        }
+        assert restore.done
+        assert restore.progress().fraction == 1.0
+        assert restore.restored_count == 2u64
+        assert std.sys.Fs.read_text("/vdj/database.xml")? == db_orig
+    }
+}

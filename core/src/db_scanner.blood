@@ -215,6 +215,36 @@ pub fn DbScanSession.step(mut s: DbScanSession, max_dirs: u64) -> bool needs { s
     }
 }
 
+/// Returns how many directories are still queued for Deep Search traversal.
+pub fn DbScanSession.pending_dirs(s: DbScanSession) -> u64 {
+    if s.queue.len() > s.queue_head {
+        s.queue.len() - s.queue_head
+    } else {
+        0u64
+    }
+}
+
+/// Advances Deep Search by up to `max_dirs` directories or until `budget_ns` elapses (always doing at least 1 directory).
+pub fn DbScanSession.step_timed(mut s: DbScanSession, max_dirs: u64, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if s.done {
+        return true
+    }
+    let start_ns = std.sys.Clock.now()
+    let steps: u64 = 0u64
+    while !s.done && steps < max_dirs {
+        let _ = s.step(1u64)
+        steps += 1u64
+        if s.done {
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= start_ns && (now - start_ns) >= budget_ns {
+            break
+        }
+    }
+    s.done
+}
+
 /// Halts further directory traversal while preserving every database discovered so far.
 pub fn DbScanSession.stop(mut s: DbScanSession) {
     if !s.done {

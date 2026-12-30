@@ -33,6 +33,7 @@ Built entirely on your own Windows machine — outputs both a **portable `.zip`*
   - **Quick Scan** *(default on launch & in popup)* automatically checks `%LOCALAPPDATA%\VirtualDJ`, `%USERPROFILE%\Documents\VirtualDJ`, **OneDrive** (`%USERPROFILE%\OneDrive\Documents\VirtualDJ` & `%OneDrive%\Documents\VirtualDJ`), mounted drive roots (`X:\VirtualDJ`), and saved custom folders.
   - **Deep Search** lets you pick specific mounted drives or folders, scans non-blockingly with a live spinner/counter and **Stop Scan** (keeping everything found so far), skips system/cache/dev/backup directories (while still scanning `AppData`), avoids symlinks, caps depth at 16, and sniffs `<VirtualDJ_Database` XML headers so unrelated `database.xml` files are ignored.
   - Selected custom folders and excluded databases persist in `%LOCALAPPDATA%\VDJ-DB-Cleaner\settings.json` across launches (with **Reset Saved** to restore defaults).
+- **Live progress bars everywhere**: startup scanning, library audit/rescan, **Scan Databases...** (Quick Scan & Deep Search), **Backup & Clean**, and **Restore Backup** all run incrementally with a live dark-studio progress bar, phase badge, completion percentage/counts, and current file/folder readout so the window stays responsive instead of appearing frozen.
 - **Dark-studio native Windows UI**: built with `pkg/ui`, `ui.app`, and a local Win32 shell bridge in `app/c/` (Win32 + D3D12 + DirectWrite — zero Electron or WebView bloat).
 
 ---

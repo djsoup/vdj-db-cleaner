@@ -120,7 +120,7 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
     })
     let title_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.work.active }
     let btn_ghost = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }
     let backup_label = "Backups (${s.backups.len()})"
 
@@ -454,7 +454,7 @@ priv fn draw_footer(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
     }
     let status_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(status_col) })
     let plan_txt = "Plan: -${s.plan.db_remove_count} DB  |  ~${s.plan.db_tombstone_count} Tombstoned  |  -${s.plan.list_remove_count} Folder/Playlist  |  -${s.plan.history_remove_count} History  (${s.plan.files.len()} file(s))"
-    let disabled = s.report.vdj_running || s.plan.total_changes() == 0u64
+    let disabled = s.work.active || s.report.vdj_running || s.plan.total_changes() == 0u64
 
     v.row("footer", ui.Box { align: .Center, gap: 12.0, style: bar_st }) { mut v =>
         v.col("status_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
@@ -469,6 +469,73 @@ priv fn draw_footer(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
             .Dark,
             .OpenConfirmClean,
         )
+    }
+}
+
+priv fn draw_indeterminate_bar(mut v: ui.View<Msg>, key: str, tick: u64, t: ui.Theme) {
+    let phase = tick % 36u64
+    let slide: f32 = if phase <= 18u64 {
+        phase.to_f32() / 18.0
+    } else {
+        (36u64 - phase).to_f32() / 18.0
+    }
+    let lead: f32 = slide * 0.72
+    let trail: f32 = 0.72 - lead
+    let c0: ui.GridTrack = if lead <= 0.001 { .Fixed { pt: 0.0 } } else { .Fr { n: lead } }
+    let c1: ui.GridTrack = .Fr { n: 0.28 }
+    let c2: ui.GridTrack = if trail <= 0.001 { .Fixed { pt: 0.0 } } else { .Fr { n: trail } }
+    let cols: [ui.GridTrack; 3] = [c0, c1, c2]
+    let track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(t.border)
+        clip_children: true
+    })
+    let pill_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(t.accent)
+    })
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }, cols) { mut v =>
+        v.spacer("lead", .Fill, .Fixed { pt: 6.0 })
+        v.col("pill", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: pill_st }) { mut _v => {} }
+        v.spacer("trail", .Fill, .Fixed { pt: 6.0 })
+    }
+}
+
+priv fn draw_work_progress_banner(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    if !s.work.active { return }
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(ui.Color.mix_srgb(t.border, t.accent, 0.45))
+        radius: 10.0
+        pad: ui.Insets.xy(16.0, 10.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let pct_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let pct = (ui.clamp01(s.work.fraction) * 100.0).to_u64()
+    let right_lbl = if s.work.indeterminate {
+        "Working..."
+    } else if s.work.total > 0u64 {
+        "$pct%  (${s.work.current}/${s.work.total})"
+    } else {
+        "$pct%"
+    }
+
+    v.col("work_banner", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: card_st }) { mut v =>
+        v.row("work_top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            ui.kit.spinner(mut v, "work_spin", 16.0, t.accent)
+            v.text("work_title", s.work.title, title_st)
+            ui.kit.badge(mut v, "work_phase", s.work.phase_label, .Accent, .Dark)
+            v.space()
+            v.text("work_pct", right_lbl, pct_st)
+        }
+        if s.work.indeterminate {
+            draw_indeterminate_bar(mut v, "work_bar_ind", s.work.pulse_tick, t)
+        } else {
+            ui.kit.progress_bar(mut v, "work_bar", s.work.fraction, 0.0, .Dark)
+        }
+        v.text("work_detail", s.work.detail, muted_st)
     }
 }
 
@@ -624,7 +691,12 @@ priv fn draw_scan_modal(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
                     ui.kit.spinner(mut v, "scan_spin", 16.0, t.accent)
                     v.text("scan_lbl", "Scanning for VirtualDJ databases...", body_st)
                 }
-                v.text("scan_counts", "Folders scanned: ${s.scan_modal.dirs_scanned}   |   Files checked: ${s.scan_modal.files_checked}   |   Found: ${s.scan_modal.found_dbs.len()}", muted_st)
+                draw_indeterminate_bar(mut v, "modal_scan_bar", s.scan_modal.pulse_tick, t)
+                if s.scan_modal.quick_pending {
+                    v.text("scan_counts", "Checking standard VirtualDJ, OneDrive, mounted drives, and saved custom folders...", muted_st)
+                } else {
+                    v.text("scan_counts", "Folders scanned: ${s.scan_modal.dirs_scanned}   |   Queued: ${s.scan_modal.pending_dirs}   |   Files checked: ${s.scan_modal.files_checked}   |   Found: ${s.scan_modal.found_dbs.len()}", muted_st)
+                }
                 v.col("cur_dir_box", ui.Box { w: .Fill, gap: 2.0, style: item_st }) { mut v =>
                     v.text("cur_dir_hdr", "Current folder", muted_st)
                     if s.scan_modal.current_dir == "" {
@@ -799,6 +871,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     v.stack("root_stack", ui.Box.fill()) { mut v =>
         v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
             draw_header(s, mut v, t)
+            draw_work_progress_banner(s, mut v, t)
             v.row("kpis", ui.Box { gap: 10.0 }) { mut v =>
                 draw_kpi_card(
                     mut v,

@@ -65,12 +65,92 @@ pub fn run_scan_selected_dbs(db_paths: [str]) -> ScanReport needs { std.sys.Env,
     run_scan_from_discovery(move disc, mounted_mask, vdj_running)
 }
 
-/// Runs the full track/list/history audit against a pre-built `Discovery`.
-pub fn run_scan_from_discovery(
+/// Phases executed during an incremental VirtualDJ library audit.
+@derive(Copy, Eq, Show)
+pub enum AuditPhase {
+    Discover
+    ParseDbs
+    ParseLists
+    VerifyLists
+    VerifySongs
+    Done
+}
+
+priv enum AuditSource {
+    Explicit { dirs: Vec<str> }
+    Merged { custom_dirs: Vec<str> }
+    SelectedDbs { db_paths: Vec<str> }
+    Ready
+}
+
+/// Incremental library audit state yielding real-time `WorkProgress` updates for UI rendering.
+pub struct AuditSession {
+    priv source: AuditSource
+    pub phase: AuditPhase
+    priv report: ScanReport
+    priv next_song_id: u64 = 1u64
+    priv next_entry_id: u64 = 1u64
+    priv db_cursor: u64 = 0u64
+    priv list_file_cursor: u64 = 0u64
+    priv list_entry_cursor: u64 = 0u64
+    priv song_cursor: u64 = 0u64
+    priv list_ref_counts: Map<str, u64>
+    priv history_ref_counts: Map<str, u64>
+    priv exists_cache: Map<str, bool>
+    priv drive_index: Map<u8, u64>
+    pub current_detail: str = "Discovering VirtualDJ databases & lists..."
+    pub done: bool = false
+}
+
+priv fn clone_str_slice(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Computes a clamped `[0.0, 1.0]` completion ratio for progress bars.
+pub fn progress_ratio(done: u64, total: u64) -> f32 {
+    if total == 0u64 || done >= total {
+        1.0
+    } else {
+        done.to_f32() / total.to_f32()
+    }
+}
+
+priv fn new_audit_session(move source: AuditSource) -> AuditSession {
+    AuditSession {
+        source: move source,
+        phase: .Discover,
+        report: empty_scan_report(),
+        list_ref_counts: Map.new<str, u64>(),
+        history_ref_counts: Map.new<str, u64>(),
+        exists_cache: Map.new<str, bool>(),
+        drive_index: Map.new<u8, u64>(),
+    }
+}
+
+/// Creates an incremental audit session over explicit VirtualDJ folders.
+pub fn AuditSession.start_explicit(dirs: [str]) -> AuditSession {
+    new_audit_session(.Explicit { dirs: clone_str_slice(dirs) })
+}
+
+/// Creates an incremental audit session merging default Quick Scan (incl. OneDrive) with saved custom folders.
+pub fn AuditSession.start_merged(custom_dirs: [str]) -> AuditSession {
+    new_audit_session(.Merged { custom_dirs: clone_str_slice(custom_dirs) })
+}
+
+/// Creates an incremental audit session restricted to the selected database paths and their sibling lists.
+pub fn AuditSession.start_selected_dbs(db_paths: [str]) -> AuditSession {
+    new_audit_session(.SelectedDbs { db_paths: clone_str_slice(db_paths) })
+}
+
+priv fn AuditSession.from_discovery(
     move disc: Discovery,
     mounted_mask: u32,
     vdj_running: bool,
-) -> ScanReport needs { std.sys.Fs } {
+) -> AuditSession {
     let report = ScanReport {
         vdj_homes: disc.vdj_homes,
         primary_home: disc.primary_home,
@@ -83,202 +163,416 @@ pub fn run_scan_from_discovery(
         drives: [],
         warnings: disc.warnings,
     }
-
-    let next_song_id: u64 = 1u64
-    let db_count = report.db_files.len()
-    for i in 0..db_count {
-        let db_path = report.db_files[i].path.clone()
-        let raw = try {
-            std.sys.Fs.read(db_path)?
-        } catch {
-            std.sys.IoError { path, kind: _ } => {
-                report.db_files[i].error_message = "Failed to read file"
-                report.warnings.push("Could not read database: $path")
-                continue
-            },
-        }
-        report.db_files[i].size_bytes = raw.len()
-        let parsed = try {
-            parse_database_xml(raw.view_of(), i, db_path, next_song_id)?
-        } catch {
-            CoreError.MalformedXml { path, detail } => {
-                report.db_files[i].error_message = detail.clone()
-                report.warnings.push("Skipping malformed database $path: $detail")
-                continue
-            },
-            CoreError.Io { detail, .. } => {
-                report.db_files[i].error_message = detail.clone()
-                report.warnings.push("Skipping database due to I/O error: $detail")
-                continue
-            },
-            CoreError.BackupInvalid { detail, .. } => {
-                report.db_files[i].error_message = detail.clone()
-                report.warnings.push("Skipping database due to invalid backup: $detail")
-                continue
-            },
-            CoreError.VdjRunning | CoreError.NoFilesSelected => {
-                report.db_files[i].error_message = "Parse error"
-                continue
-            },
-        }
-        let (db_songs, updated_id) = move parsed
-        next_song_id = updated_id
-        report.db_files[i].entry_count = db_songs.len()
-        for s in move db_songs {
-            report.songs.push(move s)
-        }
+    AuditSession {
+        source: .Ready,
+        phase: .ParseDbs,
+        report,
+        list_ref_counts: Map.new<str, u64>(),
+        history_ref_counts: Map.new<str, u64>(),
+        exists_cache: Map.new<str, bool>(),
+        drive_index: Map.new<u8, u64>(),
+        current_detail: "Parsing discovered databases...",
     }
+}
 
-    let next_entry_id: u64 = 1u64
-    let list_count = report.list_files.len()
-    for i in 0..list_count {
-        let file_path = report.list_files[i].path.clone()
-        let kind = report.list_files[i].kind
-        let raw = try {
-            std.sys.Fs.read(file_path)?
-        } catch {
-            std.sys.IoError { path, kind: _ } => {
-                report.list_files[i].error_message = "Failed to read file"
-                report.warnings.push("Could not read list file: $path")
-                continue
-            },
-        }
-        report.list_files[i].size_bytes = raw.len()
-        match kind {
-            .VdjFolder => {
-                let parsed = try {
-                    parse_vdjfolder(raw.view_of(), i, file_path, next_entry_id)?
+priv fn AuditSession.step_analysis_once(mut s: AuditSession) -> bool needs { std.sys.Fs } {
+    match s.phase {
+        .Discover | .Done => s.done,
+        .ParseDbs => {
+            let db_count = s.report.db_files.len()
+            if s.db_cursor >= db_count {
+                s.phase = .ParseLists
+                s.current_detail = "Parsing playlists & history (0/${s.report.list_files.len()})..."
+                return false
+            }
+            let i = s.db_cursor
+            s.db_cursor += 1u64
+            let db_path = s.report.db_files[i].path.clone()
+            let leaf = file_name_of(db_path)
+            s.current_detail = "Parsing database ${s.db_cursor}/$db_count: $leaf"
+            let raw = try {
+                std.sys.Fs.read(db_path)?
+            } catch {
+                std.sys.IoError { path, kind: _ } => {
+                    s.report.db_files[i].error_message = "Failed to read file"
+                    s.report.warnings.push("Could not read database: $path")
+                    if s.db_cursor >= db_count { s.phase = .ParseLists }
+                    return false
+                },
+            }
+            s.report.db_files[i].size_bytes = raw.len()
+            let parsed = try {
+                parse_database_xml(raw.view_of(), i, db_path, s.next_song_id)?
+            } catch {
+                CoreError.MalformedXml { path, detail } => {
+                    s.report.db_files[i].error_message = detail.clone()
+                    s.report.warnings.push("Skipping malformed database $path: $detail")
+                    if s.db_cursor >= db_count { s.phase = .ParseLists }
+                    return false
+                },
+                CoreError.Io { detail, .. } => {
+                    s.report.db_files[i].error_message = detail.clone()
+                    s.report.warnings.push("Skipping database due to I/O error: $detail")
+                    if s.db_cursor >= db_count { s.phase = .ParseLists }
+                    return false
+                },
+                CoreError.BackupInvalid { detail, .. } => {
+                    s.report.db_files[i].error_message = detail.clone()
+                    s.report.warnings.push("Skipping database due to invalid backup: $detail")
+                    if s.db_cursor >= db_count { s.phase = .ParseLists }
+                    return false
+                },
+                CoreError.VdjRunning | CoreError.NoFilesSelected => {
+                    s.report.db_files[i].error_message = "Parse error"
+                    if s.db_cursor >= db_count { s.phase = .ParseLists }
+                    return false
+                },
+            }
+            let (db_songs, updated_id) = move parsed
+            s.next_song_id = updated_id
+            s.report.db_files[i].entry_count = db_songs.len()
+            for song in move db_songs {
+                s.report.songs.push(move song)
+            }
+            if s.db_cursor >= db_count {
+                s.phase = .ParseLists
+                s.current_detail = "Parsing playlists & history (0/${s.report.list_files.len()})..."
+            }
+            false
+        },
+        .ParseLists => {
+            let list_count = s.report.list_files.len()
+            if s.list_file_cursor >= list_count {
+                s.phase = .VerifyLists
+                s.current_detail = "Checking playlist & history files (0/${s.report.list_entries.len()})..."
+                return false
+            }
+            let handled: u64 = 0u64
+            while handled < 4u64 && s.list_file_cursor < list_count {
+                let i = s.list_file_cursor
+                s.list_file_cursor += 1u64
+                handled += 1u64
+                let file_path = s.report.list_files[i].path.clone()
+                let kind = s.report.list_files[i].kind
+                let raw = try {
+                    std.sys.Fs.read(file_path)?
                 } catch {
-                    CoreError.MalformedXml { path, detail } => {
-                        report.list_files[i].error_message = detail.clone()
-                        report.warnings.push("Skipping malformed folder $path: $detail")
-                        continue
-                    },
-                    CoreError.Io { detail, .. } => {
-                        report.list_files[i].error_message = detail.clone()
-                        report.warnings.push("Skipping folder due to I/O error: $detail")
-                        continue
-                    },
-                    CoreError.BackupInvalid { detail, .. } => {
-                        report.list_files[i].error_message = detail.clone()
-                        report.warnings.push("Skipping folder due to invalid backup: $detail")
-                        continue
-                    },
-                    CoreError.VdjRunning | CoreError.NoFilesSelected => {
-                        report.list_files[i].error_message = "Parse error"
+                    std.sys.IoError { path, kind: _ } => {
+                        s.report.list_files[i].error_message = "Failed to read file"
+                        s.report.warnings.push("Could not read list file: $path")
                         continue
                     },
                 }
-                let (items, updated_id) = move parsed
-                next_entry_id = updated_id
-                report.list_files[i].entry_count = items.len()
-                for item in move items {
-                    report.list_entries.push(move item)
+                s.report.list_files[i].size_bytes = raw.len()
+                match kind {
+                    .VdjFolder => {
+                        let parsed = try {
+                            parse_vdjfolder(raw.view_of(), i, file_path, s.next_entry_id)?
+                        } catch {
+                            CoreError.MalformedXml { path, detail } => {
+                                s.report.list_files[i].error_message = detail.clone()
+                                s.report.warnings.push("Skipping malformed folder $path: $detail")
+                                continue
+                            },
+                            CoreError.Io { detail, .. } => {
+                                s.report.list_files[i].error_message = detail.clone()
+                                s.report.warnings.push("Skipping folder due to I/O error: $detail")
+                                continue
+                            },
+                            CoreError.BackupInvalid { detail, .. } => {
+                                s.report.list_files[i].error_message = detail.clone()
+                                s.report.warnings.push("Skipping folder due to invalid backup: $detail")
+                                continue
+                            },
+                            CoreError.VdjRunning | CoreError.NoFilesSelected => {
+                                s.report.list_files[i].error_message = "Parse error"
+                                continue
+                            },
+                        }
+                        let (items, updated_id) = move parsed
+                        s.next_entry_id = updated_id
+                        s.report.list_files[i].entry_count = items.len()
+                        for item in move items {
+                            s.report.list_entries.push(move item)
+                        }
+                    },
+                    .PlaylistM3u | .HistoryM3u => {
+                        let (items, updated_id) = parse_m3u(raw.view_of(), i, file_path, kind, s.next_entry_id)
+                        s.next_entry_id = updated_id
+                        s.report.list_files[i].entry_count = items.len()
+                        for item in move items {
+                            s.report.list_entries.push(move item)
+                        }
+                    },
+                    .MainDb | .DriveDb => (),
                 }
-            },
-            .PlaylistM3u | .HistoryM3u => {
-                let (items, updated_id) = parse_m3u(raw.view_of(), i, file_path, kind, next_entry_id)
-                next_entry_id = updated_id
-                report.list_files[i].entry_count = items.len()
-                for item in move items {
-                    report.list_entries.push(move item)
-                }
-            },
-            .MainDb | .DriveDb => (),
-        }
-    }
-
-    // Build resurrection reference maps across playlists/folders and history files.
-    let list_ref_counts = Map.new<str, u64>()
-    let history_ref_counts = Map.new<str, u64>()
-    let exists_cache = Map.new<str, bool>()
-    let drive_index = Map.new<u8, u64>()
-
-    let le_len = report.list_entries.len()
-    for i in 0..le_len {
-        if report.list_entries[i].raw_path == "" || report.list_entries[i].is_uri { continue }
-        if report.list_entries[i].kind is .HistoryM3u {
-            bump_map_count(mut history_ref_counts, report.list_entries[i].canonical_key)
-        } else {
-            bump_map_count(mut list_ref_counts, report.list_entries[i].canonical_key)
-        }
-        let e_drv = report.list_entries[i].drive_letter
-        if e_drv != 0u8 {
-            let d_idx = ensure_drive_entry(mut report.drives, mut drive_index, mounted_mask, e_drv)
-            report.drives[d_idx].list_ref_count += 1u64
-            if !report.drives[d_idx].mounted {
-                report.list_entries[i].is_offline_drive = true
-                report.offline_ref_count += 1u64
-                continue
             }
-        }
-        let e_key = report.list_entries[i].canonical_key.clone()
-        let e_res = report.list_entries[i].resolved_path.clone()
-        let exists = cached_exists(mut exists_cache, e_key, e_res)
-        if !exists {
-            report.list_entries[i].is_dead = true
-            if report.list_entries[i].kind is .HistoryM3u {
-                report.dead_history_count += 1u64
+            s.current_detail = "Parsing playlists & history (${s.list_file_cursor}/$list_count)..."
+            if s.list_file_cursor >= list_count {
+                s.phase = .VerifyLists
+                s.current_detail = "Checking playlist & history files (0/${s.report.list_entries.len()})..."
+            }
+            false
+        },
+        .VerifyLists => {
+            let le_len = s.report.list_entries.len()
+            if s.list_entry_cursor >= le_len {
+                s.report.total_songs = s.report.songs.len()
+                s.phase = .VerifySongs
+                s.current_detail = "Verifying tracks on disk (0/${s.report.total_songs})..."
+                return false
+            }
+            let handled: u64 = 0u64
+            while handled < 50u64 && s.list_entry_cursor < le_len {
+                let i = s.list_entry_cursor
+                s.list_entry_cursor += 1u64
+                handled += 1u64
+                if s.report.list_entries[i].raw_path == "" || s.report.list_entries[i].is_uri { continue }
+                if s.report.list_entries[i].kind is .HistoryM3u {
+                    bump_map_count(mut s.history_ref_counts, s.report.list_entries[i].canonical_key)
+                } else {
+                    bump_map_count(mut s.list_ref_counts, s.report.list_entries[i].canonical_key)
+                }
+                let e_drv = s.report.list_entries[i].drive_letter
+                if e_drv != 0u8 {
+                    let d_idx = ensure_drive_entry(mut s.report.drives, mut s.drive_index, s.report.mounted_mask, e_drv)
+                    s.report.drives[d_idx].list_ref_count += 1u64
+                    if !s.report.drives[d_idx].mounted {
+                        s.report.list_entries[i].is_offline_drive = true
+                        s.report.offline_ref_count += 1u64
+                        continue
+                    }
+                }
+                let e_key = s.report.list_entries[i].canonical_key.clone()
+                let e_res = s.report.list_entries[i].resolved_path.clone()
+                let exists = cached_exists(mut s.exists_cache, e_key, e_res)
+                if !exists {
+                    s.report.list_entries[i].is_dead = true
+                    if s.report.list_entries[i].kind is .HistoryM3u {
+                        s.report.dead_history_count += 1u64
+                    } else {
+                        s.report.dead_list_count += 1u64
+                    }
+                }
+            }
+            s.current_detail = "Checking playlist & history files (${s.list_entry_cursor}/$le_len)..."
+            if s.list_entry_cursor >= le_len {
+                s.report.total_songs = s.report.songs.len()
+                s.phase = .VerifySongs
+                s.current_detail = "Verifying tracks on disk (0/${s.report.total_songs})..."
+            }
+            false
+        },
+        .VerifySongs => {
+            let s_len = s.report.songs.len()
+            s.report.total_songs = s_len
+            let handled: u64 = 0u64
+            while handled < 50u64 && s.song_cursor < s_len {
+                let i = s.song_cursor
+                s.song_cursor += 1u64
+                handled += 1u64
+                let key = s.report.songs[i].canonical_key.clone()
+                let lrefs = std.Map.lookup_str(s.list_ref_counts, key) ?? 0u64
+                let hrefs = std.Map.lookup_str(s.history_ref_counts, key) ?? 0u64
+                s.report.songs[i].list_refs = lrefs
+                s.report.songs[i].history_refs = hrefs
+
+                if s.report.songs[i].is_netsearch {
+                    s.report.songs[i].issue = .Some(.NetSearchGhost)
+                    s.report.netsearch_count += 1u64
+                    if flag_is_hidden(s.report.songs[i].flag) {
+                        s.report.netsearch_hidden_count += 1u64
+                    }
+                    continue
+                }
+                if s.report.songs[i].is_uri || s.report.songs[i].raw_path == "" {
+                    s.report.songs[i].issue = .None
+                    continue
+                }
+
+                let drv = s.report.songs[i].drive_letter
+                if drv != 0u8 {
+                    let d_idx = ensure_drive_entry(mut s.report.drives, mut s.drive_index, s.report.mounted_mask, drv)
+                    s.report.drives[d_idx].song_count += 1u64
+                    if s.report.songs[i].poi_count > 0u64 {
+                        s.report.drives[d_idx].poi_song_count += 1u64
+                    }
+                    if !s.report.drives[d_idx].mounted {
+                        s.report.songs[i].is_offline_drive = true
+                        s.report.songs[i].issue = .Some(.OfflineDrive)
+                        s.report.offline_song_count += 1u64
+                        continue
+                    }
+                }
+
+                let s_res = s.report.songs[i].resolved_path.clone()
+                let exists = cached_exists(mut s.exists_cache, key, s_res)
+                s.report.songs[i].file_exists = exists
+                if !exists {
+                    s.report.songs[i].issue = .Some(.MissingLocal)
+                    s.report.missing_count += 1u64
+                } else if flag_is_hidden(s.report.songs[i].flag) {
+                    s.report.songs[i].issue = .Some(.HiddenRemoved)
+                    s.report.hidden_count += 1u64
+                } else {
+                    s.report.songs[i].issue = .None
+                }
+            }
+            if s.song_cursor >= s_len {
+                s.report.drives.sort_by { a, b => a.letter.cmp(b.letter) }
+                s.phase = .Done
+                s.done = true
+                s.current_detail = "Scan complete."
+                true
             } else {
-                report.dead_list_count += 1u64
+                s.current_detail = "Verifying tracks on disk (${s.song_cursor}/$s_len)..."
+                false
             }
-        }
+        },
     }
+}
 
-    // Classify every database song record.
-    let s_len = report.songs.len()
-    report.total_songs = s_len
-    for i in 0..s_len {
-        let key = report.songs[i].canonical_key.clone()
-        let lrefs = std.Map.lookup_str(list_ref_counts, key) ?? 0u64
-        let hrefs = std.Map.lookup_str(history_ref_counts, key) ?? 0u64
-        report.songs[i].list_refs = lrefs
-        report.songs[i].history_refs = hrefs
-
-        if report.songs[i].is_netsearch {
-            report.songs[i].issue = .Some(.NetSearchGhost)
-            report.netsearch_count += 1u64
-            if flag_is_hidden(report.songs[i].flag) {
-                report.netsearch_hidden_count += 1u64
-            }
-            continue
-        }
-        if report.songs[i].is_uri || report.songs[i].raw_path == "" {
-            report.songs[i].issue = .None
-            continue
-        }
-
-        let drv = report.songs[i].drive_letter
-        if drv != 0u8 {
-            let d_idx = ensure_drive_entry(mut report.drives, mut drive_index, mounted_mask, drv)
-            report.drives[d_idx].song_count += 1u64
-            if report.songs[i].poi_count > 0u64 {
-                report.drives[d_idx].poi_song_count += 1u64
-            }
-            if !report.drives[d_idx].mounted {
-                report.songs[i].is_offline_drive = true
-                report.songs[i].issue = .Some(.OfflineDrive)
-                report.offline_song_count += 1u64
-                continue
-            }
-        }
-
-        let s_res = report.songs[i].resolved_path.clone()
-        let exists = cached_exists(mut exists_cache, key, s_res)
-        report.songs[i].file_exists = exists
-        if !exists {
-            report.songs[i].issue = .Some(.MissingLocal)
-            report.missing_count += 1u64
-        } else if flag_is_hidden(report.songs[i].flag) {
-            report.songs[i].issue = .Some(.HiddenRemoved)
-            report.hidden_count += 1u64
-        } else {
-            report.songs[i].issue = .None
-        }
+/// Advances the audit session by one unit of work, returning `true` when complete.
+pub fn AuditSession.step_once(mut s: AuditSession) -> bool needs { std.sys.Env, std.sys.Fs, PlatformProbe } {
+    if s.done {
+        return true
     }
+    if s.phase is .Discover {
+        let mounted_mask = PlatformProbe.mounted_drive_mask()
+        let vdj_running = PlatformProbe.is_vdj_running()
+        let src = std.mem.replace(mut s.source, .Ready)
+        let disc = match move src {
+            .Explicit { dirs } => discover_vdj_files(dirs.view_of(), mounted_mask),
+            .Merged { custom_dirs } => discover_merged_vdj_files(custom_dirs.view_of(), mounted_mask),
+            .SelectedDbs { db_paths } => discover_from_db_paths(db_paths.view_of()),
+            .Ready => Discovery { vdj_homes: [], primary_home: "", db_files: [], list_files: [], warnings: [] },
+        }
+        s.report = ScanReport {
+            vdj_homes: disc.vdj_homes,
+            primary_home: disc.primary_home,
+            mounted_mask,
+            vdj_running,
+            db_files: disc.db_files,
+            list_files: disc.list_files,
+            songs: [],
+            list_entries: [],
+            drives: [],
+            warnings: disc.warnings,
+        }
+        s.phase = .ParseDbs
+        s.current_detail = "Found ${s.report.db_files.len()} database(s) and ${s.report.list_files.len()} list/history file(s)..."
+        return false
+    }
+    s.step_analysis_once()
+}
 
-    report.drives.sort_by { a, b => a.letter.cmp(b.letter) }
-    move report
+/// Advances the audit session up to `max_steps` or until `budget_ns` elapses.
+/// Returns immediately after leaving `.Discover` so the UI can paint the determinate progress bar transition.
+pub fn AuditSession.step_budgeted(
+    mut s: AuditSession,
+    max_steps: u64,
+    budget_ns: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, PlatformProbe } {
+    if s.done {
+        return true
+    }
+    let was_discover = s.phase is .Discover
+    let start_ns = std.sys.Clock.now()
+    let finished = s.step_once()
+    if finished || was_discover {
+        return finished
+    }
+    let steps: u64 = 1u64
+    while !s.done && steps < max_steps {
+        let now = std.sys.Clock.now()
+        if now >= start_ns && (now - start_ns) >= budget_ns {
+            break
+        }
+        let _ = s.step_once()
+        steps += 1u64
+    }
+    s.done
+}
+
+/// Builds a monotonic `WorkProgress` snapshot representing the current audit phase.
+pub fn AuditSession.progress(s: AuditSession) -> WorkProgress {
+    match s.phase {
+        .Discover => WorkProgress {
+            phase_label: "Discovering",
+            detail: s.current_detail.clone(),
+            fraction: 0.04,
+            indeterminate: true,
+        },
+        .ParseDbs => {
+            let total = s.report.db_files.len()
+            let r = progress_ratio(s.db_cursor, total)
+            WorkProgress {
+                phase_label: "Parsing DBs",
+                detail: s.current_detail.clone(),
+                current: s.db_cursor,
+                total,
+                fraction: 0.08 + 0.17 * r,
+            }
+        },
+        .ParseLists => {
+            let total = s.report.list_files.len()
+            let r = progress_ratio(s.list_file_cursor, total)
+            WorkProgress {
+                phase_label: "Parsing Lists",
+                detail: s.current_detail.clone(),
+                current: s.list_file_cursor,
+                total,
+                fraction: 0.25 + 0.15 * r,
+            }
+        },
+        .VerifyLists => {
+            let total = s.report.list_entries.len()
+            let r = progress_ratio(s.list_entry_cursor, total)
+            WorkProgress {
+                phase_label: "Checking Lists",
+                detail: s.current_detail.clone(),
+                current: s.list_entry_cursor,
+                total,
+                fraction: 0.40 + 0.20 * r,
+            }
+        },
+        .VerifySongs => {
+            let total = s.report.songs.len()
+            let r = progress_ratio(s.song_cursor, total)
+            WorkProgress {
+                phase_label: "Verifying Tracks",
+                detail: s.current_detail.clone(),
+                current: s.song_cursor,
+                total,
+                fraction: 0.60 + 0.36 * r,
+            }
+        },
+        .Done => WorkProgress {
+            phase_label: "Complete",
+            detail: s.current_detail.clone(),
+            current: 1u64,
+            total: 1u64,
+            fraction: 1.0,
+        },
+    }
+}
+
+/// Moves the completed `ScanReport` out of the session without copying it.
+pub fn AuditSession.take_report(mut s: AuditSession) -> ScanReport {
+    std.mem.replace(mut s.report, empty_scan_report())
+}
+
+/// Runs the full track/list/history audit against a pre-built `Discovery`.
+pub fn run_scan_from_discovery(
+    move disc: Discovery,
+    mounted_mask: u32,
+    vdj_running: bool,
+) -> ScanReport needs { std.sys.Fs } {
+    let sess = AuditSession.from_discovery(move disc, mounted_mask, vdj_running)
+    while !sess.done {
+        let _ = sess.step_analysis_once()
+    }
+    sess.take_report()
 }
 
 /// Builds a surgical cleanup plan from a `ScanReport`, options, and user deselections.

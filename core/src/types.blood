@@ -402,3 +402,38 @@ pub fn format_byte_size(bytes: u64) -> str {
         "$bytes B"
     }
 }
+
+/// Live progress snapshot emitted by incremental core sessions (`AuditSession`, `CleanSession`, `RestoreSession`).
+pub struct WorkProgress {
+    pub phase_label: str
+    pub detail: str
+    pub current: u64 = 0u64
+    pub total: u64 = 0u64
+    pub fraction: f32 = 0.0
+    pub indeterminate: bool = false
+}
+
+/// Constructs an empty placeholder `ScanReport` used before initial scan completes or when taking a report out of a session.
+pub fn empty_scan_report() -> ScanReport {
+    ScanReport {
+        vdj_homes: [],
+        primary_home: "",
+        mounted_mask: 0u32,
+        vdj_running: false,
+        db_files: [],
+        list_files: [],
+        songs: [],
+        list_entries: [],
+        drives: [],
+        warnings: [],
+    }
+}
+
+/// Constructs an empty placeholder `CleanPlan`.
+pub fn empty_clean_plan() -> CleanPlan {
+    CleanPlan {
+        files: [],
+        song_actions: [],
+        list_remove: [],
+    }
+}

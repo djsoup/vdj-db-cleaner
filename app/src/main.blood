@@ -14,14 +14,28 @@ pub fn main() -> u8 {
         if !(action is .LaunchGui) {
             return run_cli_action(move action)
         }
-        let state = init_app_state([])
-        ui.app.run(
-            "VDJ DB Cleaner",
-            1180.0,
-            780.0,
-            move state,
-            draw_app,
+        let state = init_app_state_deferred()
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened = false
+        while r.next(
+            mut state,
+            { s, mut sh => {
+                sh.window(ui.app.MAIN, "VDJ DB Cleaner", 1180.0, 780.0)
+                if s.needs_initial_scan {
+                    sh.at("initial_scan", 0u64, .StartInitialScan)
+                }
+            } },
+            { _wid, s, mut v => draw_app(s, mut v) },
             { mut s, move msg, mut cmds => handle_msg(mut s, move msg, mut cmds) },
-        )
+        ) {
+            if !opened {
+                if !r.is_open(ui.app.MAIN) {
+                    return 2u8
+                }
+                opened = true
+            }
+        }
+        0u8
     }
 }
