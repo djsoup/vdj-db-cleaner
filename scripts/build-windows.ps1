@@ -207,6 +207,18 @@ function Invoke-SmokeTest([string]$ExePath) {
         [System.IO.File]::WriteAllText($liveTrack, "live-audio")
         [System.IO.File]::WriteAllText($hiddenTrack, "hidden-audio")
 
+        $mountedLetters = @([System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() })
+        $offlineLetter = @('Z','Y','X','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F','E','D') |
+            Where-Object { $mountedLetters -notcontains $_ } |
+            Select-Object -First 1
+        $offlineSongXml = ""
+        if ($offlineLetter) {
+            Write-Host "Using unmounted drive letter ${offlineLetter}: for offline-drive protection test."
+            $offlineSongXml = "`r`n  <Song FilePath=`"${offlineLetter}:\Unplugged\External.mp3`" Flag=`"0`" />"
+        } else {
+            Write-Warning "All drive letters D:-Z: appear mounted; skipping offline-drive protection check."
+        }
+
         $dbPath = Join-Path $vdj "database.xml"
         $dbOrig = @"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -217,8 +229,7 @@ function Invoke-SmokeTest([string]$ExePath) {
   </Song>
   <Song FilePath="$music\missing.mp3" Flag="16" />
   <Song FilePath="$hiddenTrack" Flag="1" />
-  <Song FilePath="netsearch://td999" Flag="257" />
-  <Song FilePath="Z:\Unplugged\External.mp3" Flag="0" />
+  <Song FilePath="netsearch://td999" Flag="257" />$offlineSongXml
 </VirtualDJ_Database>
 "@
         $folderPath = Join-Path $vdj "Folders\Crate.vdjfolder"
@@ -250,7 +261,9 @@ function Invoke-SmokeTest([string]$ExePath) {
         if ($dbAfter -match "missing\.mp3") { throw "Missing track was not removed!" }
         if ($dbAfter -match "hidden\.mp3") { throw "Hidden Flag=1 track was not removed!" }
         if ($dbAfter -notmatch "netsearch://td999") { throw "Default Keep NetSearch entry was unexpectedly removed!" }
-        if ($dbAfter -notmatch "Z:\\Unplugged\\External\.mp3") { throw "Offline Z: drive track was unexpectedly removed!" }
+        if ($offlineLetter -and $dbAfter -notmatch ([regex]::Escape("${offlineLetter}:\Unplugged\External.mp3"))) {
+            throw "Offline ${offlineLetter}: drive track was unexpectedly removed!"
+        }
 
         $histAfter = [System.IO.File]::ReadAllText($histPath, $utf8NoBom)
         if ($histAfter -match "missing\.mp3" -or $histAfter -notmatch "keep\.mp3") {

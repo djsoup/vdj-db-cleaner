@@ -67,10 +67,11 @@ uint32_t vdj_win_mounted_drives(void) {
         root[2] = L'\\';
         root[3] = L'\0';
         UINT dtype = GetDriveTypeW(root);
-        if (dtype == DRIVE_FIXED ||
-            dtype == DRIVE_REMOVABLE ||
-            dtype == DRIVE_REMOTE ||
-            dtype == DRIVE_RAMDISK) {
+        if ((dtype == DRIVE_FIXED ||
+             dtype == DRIVE_REMOVABLE ||
+             dtype == DRIVE_REMOTE ||
+             dtype == DRIVE_RAMDISK) &&
+            GetFileAttributesW(root) != INVALID_FILE_ATTRIBUTES) {
             out_mask |= (1u << i);
         }
     }
