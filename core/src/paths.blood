@@ -108,12 +108,12 @@ pub fn parent_dir(path: str) -> str {
         i -= 1u64
         if is_sep(path.byte(i)) {
             if i == 0u64 {
-                return path[0u64..1u64]
+                return path[0u64..1u64].clone()
             }
             if i == 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == ':' {
-                return path[0u64..3u64]
+                return path[0u64..3u64].clone()
             }
-            return path[0u64..i]
+            return path[0u64..i].clone()
         }
     }
     ""
@@ -127,7 +127,7 @@ pub fn file_name_of(path: str) -> str {
     while i > 0u64 {
         i -= 1u64
         if is_sep(path.byte(i)) {
-            return path[i + 1u64..n]
+            return path[i + 1u64..n].clone()
         }
     }
     path.clone()
@@ -189,13 +189,11 @@ pub fn canonical_key(resolved_path: str) -> str {
     }
     let norm = t.replace("/", "\\")
     // Strip trailing backslashes except for roots like `C:\` or `\`
-    while norm.len() > 3u64 && norm.byte(norm.len() - 1u64) == '\\' {
-        norm = norm[0u64..norm.len() - 1u64]
+    let end = norm.len()
+    while end > 3u64 && norm.byte(end - 1u64) == '\\' {
+        end -= 1u64
     }
-    if norm.len() == 2u64 && is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':' {
-        return std.text.ascii_lower_str(norm)
-    }
-    std.text.ascii_lower_str(norm)
+    std.text.ascii_lower_str(norm[0u64..end])
 }
 
 /// True when `p` looks like a `.vdjfolder` file.
