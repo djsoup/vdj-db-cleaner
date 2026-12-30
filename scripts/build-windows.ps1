@@ -115,38 +115,67 @@ function Ensure-LlvmTools {
 }
 
 function Ensure-Blood {
+    $defaultBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
     $bloodCmd = Get-Command "blood.exe" -ErrorAction SilentlyContinue
     if (-not $bloodCmd) {
-        $defaultBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
         if (Test-Path -LiteralPath (Join-Path $defaultBin "blood.exe")) {
             $env:PATH = "$defaultBin;$env:PATH"
             $bloodCmd = Get-Command "blood.exe" -ErrorAction SilentlyContinue
         }
     }
-    if (-not $bloodCmd -and $InstallBlood) {
-        Write-Step "Installing Blood v$BloodPin via official install.ps1"
-        $tmpScript = Join-Path $env:TEMP "blood-install-$BloodPin.ps1"
-        Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $tmpScript
-        try {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmpScript -Version $BloodPin
-            if ($LASTEXITCODE -ne 0) {
-                throw "Blood installer failed with exit code $LASTEXITCODE"
+
+    $verPattern = "\bblood\s+" + [regex]::Escape($BloodPin) + "\b"
+    $ver = ""
+    $versionOk = $false
+    if ($bloodCmd) {
+        $ver = ((& $bloodCmd.Source --version) | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $ver -match $verPattern) {
+            $versionOk = $true
+        }
+    }
+
+    $needsInstall = (-not $bloodCmd) -or (-not $versionOk)
+    if ($needsInstall) {
+        if ($InstallBlood) {
+            if ($bloodCmd) {
+                Write-Step "Upgrading Blood ($ver) to v$BloodPin via official install.ps1"
+            } else {
+                Write-Step "Installing Blood v$BloodPin via official install.ps1"
             }
-        } finally {
-            Remove-Item -LiteralPath $tmpScript -Force -ErrorAction SilentlyContinue
-        }
-        $defaultBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
-        if (Test-Path -LiteralPath (Join-Path $defaultBin "blood.exe")) {
-            $env:PATH = "$defaultBin;$env:PATH"
-            $bloodCmd = Get-Command "blood.exe" -ErrorAction SilentlyContinue
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $tmpScript = Join-Path $env:TEMP "blood-install-$BloodPin.ps1"
+            Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$BloodPin/tools/install/install.ps1" -OutFile $tmpScript
+            try {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmpScript -Version $BloodPin
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Blood installer failed with exit code $LASTEXITCODE"
+                }
+            } finally {
+                Remove-Item -LiteralPath $tmpScript -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath (Join-Path $defaultBin "blood.exe")) {
+                $env:PATH = "$defaultBin;$env:PATH"
+                $bloodCmd = Get-Command (Join-Path $defaultBin "blood.exe") -ErrorAction SilentlyContinue
+            }
+            if (-not $bloodCmd) {
+                $bloodCmd = Get-Command "blood.exe" -ErrorAction SilentlyContinue
+            }
+            if (-not $bloodCmd) {
+                throw "blood.exe was not found after running install.ps1."
+            }
+        } elseif ($bloodCmd) {
+            throw "Found '$ver', but this workspace requires Blood v$BloodPin (Windows does not support automatic toolchain downloads). Re-run with -InstallBlood to upgrade."
+        } else {
+            throw "blood.exe not found. Re-run with -InstallBlood or install Blood v$BloodPin manually."
         }
     }
-    if (-not $bloodCmd) {
-        throw "blood.exe not found. Re-run with -InstallBlood or install Blood v$BloodPin manually."
-    }
-    $ver = (& $bloodCmd.Source --version)
+
+    $ver = ((& $bloodCmd.Source --version) | Select-Object -First 1)
     if ($LASTEXITCODE -ne 0) {
         throw "blood --version failed ($LASTEXITCODE)"
+    }
+    if ($ver -notmatch $verPattern) {
+        throw "Expected Blood v$BloodPin, but '$($bloodCmd.Source)' reported '$ver'."
     }
     Write-Host "Using $ver ($($bloodCmd.Source))"
     return $bloodCmd.Source
