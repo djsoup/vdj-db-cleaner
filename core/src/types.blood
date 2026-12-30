@@ -1,0 +1,357 @@
+/// Shared types, flag bitmasks, options, scan models, cleanup plans, and backup metadata.
+namespace vdj_core
+
+/// Bit 0 (0x01): track hidden / "removed from search DB".
+pub const FLAG_HIDDEN: u64 = 1u64
+/// Bit 4 (0x10): file not found on disk.
+pub const FLAG_MISSING: u64 = 16u64
+/// Bit 5 (0x20): karaoke format.
+pub const FLAG_KARAOKE: u64 = 32u64
+/// Bit 6 (0x40): video format.
+pub const FLAG_VIDEO: u64 = 64u64
+/// Bit 8 (0x100): online / NetSearch streaming item.
+pub const FLAG_NETSEARCH: u64 = 256u64
+
+/// Policy for History `.m3u` files containing deleted tracks.
+@derive(Copy, Eq, Show)
+pub enum HistoryMode {
+    /// Remove dead track entries from History `.m3u` files and delete them from `database.xml`.
+    PruneAll
+    /// Leave History `.m3u` files intact; keep `Flag |= 1` tombstones in `database.xml` so VDJ never resurrects them.
+    TombstoneKeepHistory
+    /// Leave History `.m3u` files intact and delete dead tracks from `database.xml` (warning: VDJ may re-add them).
+    SkipHistory
+}
+
+/// Policy for `netsearch://` / online streaming database entries.
+@derive(Copy, Eq, Show)
+pub enum NetSearchMode {
+    /// Never remove NetSearch entries.
+    Keep
+    /// Remove only NetSearch entries that already have the hidden flag (`Flag & 1`).
+    HiddenOnly
+    /// Remove all NetSearch entries.
+    All
+}
+
+/// What kind of VirtualDJ file a record originated from.
+@derive(Copy, Eq, Show)
+pub enum SourceKind {
+    MainDb
+    DriveDb
+    VdjFolder
+    PlaylistM3u
+    HistoryM3u
+}
+
+/// Classification of a detected cleanup issue.
+@derive(Copy, Eq, Show)
+pub enum IssueKind {
+    MissingLocal
+    HiddenRemoved
+    DeadListRef
+    DeadHistoryRef
+    NetSearchGhost
+    OfflineDrive
+}
+
+/// Action to take on one `<Song>` entry inside a `database.xml`.
+@derive(Copy, Eq, Show)
+pub enum SongAction {
+    Keep
+    Remove
+    Tombstone
+}
+
+/// Metadata for a discovered VirtualDJ database or list/history file.
+@derive(Eq, Show)
+pub struct DiscoveredFile {
+    pub path: str
+    pub kind: SourceKind
+    pub drive_letter: u8 = 0u8
+    pub size_bytes: u64 = 0u64
+    pub entry_count: u64 = 0u64
+    pub error_message: str = ""
+}
+
+/// One parsed `<Song>` block from a `database.xml` file.
+pub struct SongRecord {
+    pub id: u64
+    pub db_index: u64
+    pub db_path: str
+    pub raw_path: str
+    pub resolved_path: str
+    pub canonical_key: str
+    pub block_start: u64
+    pub block_end: u64
+    pub open_start: u64
+    pub open_end: u64
+    pub flag_val_start: u64 = 0u64
+    pub flag_val_end: u64 = 0u64
+    pub has_flag_attr: bool = false
+    pub flag: u64 = 0u64
+    pub file_size: u64 = 0u64
+    pub author: str = ""
+    pub title: str = ""
+    pub play_count: u64 = 0u64
+    pub poi_count: u64 = 0u64
+    pub drive_letter: u8 = 0u8
+    pub is_netsearch: bool = false
+    pub is_uri: bool = false
+    pub is_offline_drive: bool = false
+    pub file_exists: bool = false
+    pub list_refs: u64 = 0u64
+    pub history_refs: u64 = 0u64
+    pub issue: Option<IssueKind> = .None
+}
+
+/// One parsed track entry from a `.vdjfolder`, `Playlists/*.m3u`, or `History/*.m3u` file.
+pub struct ListEntryRef {
+    pub id: u64
+    pub file_index: u64
+    pub file_path: str
+    pub kind: SourceKind
+    pub raw_path: str
+    pub resolved_path: str
+    pub canonical_key: str
+    pub span_start: u64
+    pub span_end: u64
+    pub drive_letter: u8 = 0u8
+    pub is_uri: bool = false
+    pub is_offline_drive: bool = false
+    pub is_dead: bool = false
+    pub artist: str = ""
+    pub title: str = ""
+}
+
+/// Per-drive-letter summary used to protect unplugged drives and enable opt-in retired-drive purging.
+@derive(Copy, Eq, Show)
+pub struct DriveSummary {
+    pub letter: u8
+    pub mounted: bool
+    pub song_count: u64 = 0u64
+    pub poi_song_count: u64 = 0u64
+    pub list_ref_count: u64 = 0u64
+}
+
+/// User-configurable cleanup rules.
+pub struct CleanupOptions {
+    pub clean_missing: bool = true
+    pub clean_hidden_flag: bool = true
+    pub clean_dead_lists: bool = true
+    pub history_mode: HistoryMode = .PruneAll
+    pub netsearch_mode: NetSearchMode = .Keep
+    pub retired_drives: Vec<u8> = []
+    pub excluded_dbs: Vec<str> = []
+}
+
+/// Complete cross-referenced scan across all discovered VirtualDJ files.
+pub struct ScanReport {
+    pub vdj_homes: Vec<str>
+    pub primary_home: str
+    pub mounted_mask: u32
+    pub vdj_running: bool
+    pub db_files: Vec<DiscoveredFile>
+    pub list_files: Vec<DiscoveredFile>
+    pub songs: Vec<SongRecord>
+    pub list_entries: Vec<ListEntryRef>
+    pub drives: Vec<DriveSummary>
+    pub warnings: Vec<str>
+    pub total_songs: u64 = 0u64
+    pub missing_count: u64 = 0u64
+    pub hidden_count: u64 = 0u64
+    pub netsearch_count: u64 = 0u64
+    pub netsearch_hidden_count: u64 = 0u64
+    pub dead_list_count: u64 = 0u64
+    pub dead_history_count: u64 = 0u64
+    pub offline_song_count: u64 = 0u64
+    pub offline_ref_count: u64 = 0u64
+}
+
+/// Summary of planned edits for a single file.
+@derive(Eq, Show)
+pub struct PlannedFile {
+    pub path: str
+    pub kind: SourceKind
+    pub remove_count: u64 = 0u64
+    pub tombstone_count: u64 = 0u64
+}
+
+/// Exact surgical cleanup plan ready to preview or execute.
+pub struct CleanPlan {
+    pub files: Vec<PlannedFile>
+    pub song_actions: Vec<SongAction>
+    pub list_remove: Vec<bool>
+    pub db_remove_count: u64 = 0u64
+    pub db_tombstone_count: u64 = 0u64
+    pub list_remove_count: u64 = 0u64
+    pub history_remove_count: u64 = 0u64
+    pub resurrection_warnings: u64 = 0u64
+    pub backup_dir_hint: str = ""
+}
+
+/// One file recorded inside a backup manifest.
+@derive(std.Json, Eq, Show)
+pub struct BackupEntry {
+    pub original_path: str
+    pub backup_rel_path: str
+    pub original_size: u64
+    pub removed_count: u64
+    pub tombstoned_count: u64
+}
+
+/// On-disk JSON manifest stored beside every timestamped backup.
+@derive(std.Json, Eq, Show)
+pub struct BackupManifest {
+    pub version: str
+    pub timestamp: str
+    pub created_unix_s: i64
+    pub db_removed: u64
+    pub db_tombstoned: u64
+    pub list_removed: u64
+    pub history_removed: u64
+    pub files: Vec<BackupEntry>
+}
+
+/// Discovered backup folder shown in the Restore dialog / CLI.
+@derive(Eq, Show)
+pub struct BackupInfo {
+    pub dir: str
+    pub manifest: BackupManifest
+}
+
+/// Result of executing a cleanup plan.
+@derive(Eq, Show)
+pub struct CleanResult {
+    pub backup_dir: str
+    pub files_modified: u64
+    pub db_removed: u64
+    pub db_tombstoned: u64
+    pub list_removed: u64
+    pub history_removed: u64
+}
+
+/// Typed errors raised by `vdj_core`.
+@derive(Eq)
+pub enum CoreError {
+    VdjRunning
+    MalformedXml { path: str, detail: str }
+    Io { path: str, detail: str }
+    BackupInvalid { path: str, detail: str }
+    NoFilesSelected
+}
+
+impl std.Show for CoreError {
+    fn show(x: CoreError, mut s: str) {
+        match x {
+            .VdjRunning => s.push("VirtualDJ is currently running. Close VirtualDJ before modifying databases."),
+            .MalformedXml { path, detail } => s.push("Malformed XML in $path: $detail"),
+            .Io { path, detail } => s.push("I/O error on $path: $detail"),
+            .BackupInvalid { path, detail } => s.push("Invalid backup at $path: $detail"),
+            .NoFilesSelected => s.push("No cleanup changes were selected."),
+        }
+    }
+}
+
+/// Returns true if `options.retired_drives` contains `letter` (uppercase ASCII).
+pub fn is_drive_retired(options: CleanupOptions, letter: u8) -> bool {
+    let target = if letter >= 'a' && letter <= 'z' { letter - ('a' - 'A') } else { letter }
+    for d in options.retired_drives {
+        if d == target { return true }
+    }
+    false
+}
+
+/// Returns true if a database path is excluded from cleanup.
+pub fn is_db_excluded(options: CleanupOptions, db_path: str) -> bool {
+    for p in options.excluded_dbs {
+        if p == db_path { return true }
+    }
+    false
+}
+
+/// Formats a `SourceKind` as a short human-readable label.
+pub fn SourceKind.label(kind: SourceKind) -> str {
+    match kind {
+        .MainDb => "Main DB",
+        .DriveDb => "Drive DB",
+        .VdjFolder => "Folder",
+        .PlaylistM3u => "Playlist",
+        .HistoryM3u => "History",
+    }
+}
+
+/// Formats an `IssueKind` as a short badge label.
+pub fn IssueKind.label(kind: IssueKind) -> str {
+    match kind {
+        .MissingLocal => "Missing",
+        .HiddenRemoved => "Flag=1",
+        .DeadListRef => "Dead List",
+        .DeadHistoryRef => "Dead History",
+        .NetSearchGhost => "NetSearch",
+        .OfflineDrive => "Offline Drive",
+    }
+}
+
+/// Formats a `CleanupOptions` with defaults matching user preferences.
+pub fn CleanupOptions.defaults() -> CleanupOptions {
+    CleanupOptions {}
+}
+
+/// Total number of file-mutating operations inside `plan`.
+pub fn CleanPlan.total_changes(plan: CleanPlan) -> u64 {
+    plan.db_remove_count + plan.db_tombstone_count + plan.list_remove_count + plan.history_remove_count
+}
+
+/// Helper to construct a zeroed `SongRecord` with defaults.
+pub fn empty_song_record(id: u64, db_index: u64, db_path: str) -> SongRecord {
+    SongRecord {
+        id,
+        db_index,
+        db_path: db_path.clone(),
+        raw_path: "",
+        resolved_path: "",
+        canonical_key: "",
+        block_start: 0u64,
+        block_end: 0u64,
+        open_start: 0u64,
+        open_end: 0u64,
+    }
+}
+
+/// Helper returning whether `flag` has the Hidden/Removed-from-Search bit set.
+pub fn flag_is_hidden(flag: u64) -> bool {
+    (flag & FLAG_HIDDEN) != 0u64
+}
+
+/// Helper returning whether `flag` has the Video bit set.
+pub fn flag_is_video(flag: u64) -> bool {
+    (flag & FLAG_VIDEO) != 0u64
+}
+
+/// Helper returning whether `flag` has the Karaoke bit set.
+pub fn flag_is_karaoke(flag: u64) -> bool {
+    (flag & FLAG_KARAOKE) != 0u64
+}
+
+/// Helper returning whether `flag` has the Missing bit set.
+pub fn flag_is_missing(flag: u64) -> bool {
+    (flag & FLAG_MISSING) != 0u64
+}
+
+/// Helper returning whether `flag` has the NetSearch/Online bit set.
+pub fn flag_is_netsearch(flag: u64) -> bool {
+    (flag & FLAG_NETSEARCH) != 0u64
+}
+
+/// Builds a human-readable single-line label for a drive letter byte (e.g. `"E:"`).
+pub fn format_drive_label(letter: u8) -> str {
+    if letter >= 'A' && letter <= 'Z' {
+        let s: str = ""
+        s.push_byte(letter)
+        s.push(":")
+        s
+    } else {
+        "?"
+    }
+}

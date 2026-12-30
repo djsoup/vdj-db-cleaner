@@ -1,0 +1,119 @@
+/// Plain-text and RFC-4180 CSV audit report formatters.
+namespace vdj_core
+
+priv fn push_csv_field(mut out: str, field: str) {
+    let needs_quote = field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r")
+    if !needs_quote {
+        out.push(field)
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(field.len() + 8u64)
+    buf.push_byte('"')
+    for i in 0..field.len() {
+        let b = field.byte(i)
+        if b == '"' {
+            buf.push_byte('"')
+            buf.push_byte('"')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.push_byte('"')
+    let encoded = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(buf.view_of()),
+    }
+    out.push(encoded)
+}
+
+/// Formats a readable plain-text summary of a `ScanReport` and `CleanPlan`.
+pub fn format_report_text(report: ScanReport, plan: CleanPlan) -> str {
+    let out: str = ""
+    out.push("VDJ DB Cleaner Audit Report\n")
+    out.push("===========================\n")
+    out.push("VirtualDJ running: ")
+    out.push(if report.vdj_running { "YES (close before cleaning)\n" } else { "No\n" })
+    out.push("Databases found: ${report.db_files.len()}\n")
+    for d in report.db_files {
+        out.push("  - [${d.kind.label()}] ${d.path} (${d.entry_count} songs)\n")
+    }
+    out.push("Lists & History files found: ${report.list_files.len()}\n")
+    out.push("\nFindings:\n")
+    out.push("  Total songs indexed:     ${report.total_songs}\n")
+    out.push("  Missing local files:     ${report.missing_count}\n")
+    out.push("  Hidden (Flag=1) ghosts:  ${report.hidden_count}\n")
+    out.push("  Dead folder/playlist:    ${report.dead_list_count}\n")
+    out.push("  Dead history entries:    ${report.dead_history_count}\n")
+    out.push("  NetSearch entries:       ${report.netsearch_count} (${report.netsearch_hidden_count} hidden)\n")
+    out.push("  Offline drive songs:     ${report.offline_song_count}\n")
+
+    if report.drives.len() > 0u64 {
+        out.push("\nDrives:\n")
+        for drv in report.drives {
+            let state = if drv.mounted { "mounted" } else { "OFFLINE" }
+            out.push("  - ${format_drive_label(drv.letter)} [$state] ${drv.song_count} songs (${drv.poi_song_count} with cues), ${drv.list_ref_count} list refs\n")
+        }
+    }
+
+    out.push("\nPlanned Actions:\n")
+    out.push("  DB songs to remove:      ${plan.db_remove_count}\n")
+    out.push("  DB songs to tombstone:   ${plan.db_tombstone_count}\n")
+    out.push("  Folder/Playlist pruned:  ${plan.list_remove_count}\n")
+    out.push("  History entries pruned:  ${plan.history_remove_count}\n")
+    if plan.resurrection_warnings > 0u64 {
+        out.push("  Resurrection warnings:   ${plan.resurrection_warnings} removed tracks remain in History\n")
+    }
+    if report.warnings.len() > 0u64 {
+        out.push("\nWarnings:\n")
+        for w in report.warnings {
+            out.push("  ! $w\n")
+        }
+    }
+    out
+}
+
+/// Formats all detected issues as an RFC-4180 CSV spreadsheet.
+pub fn format_report_csv(report: ScanReport) -> str {
+    let out: str = "Category,Source,SourceKind,Flag,Cues,ListRefs,HistoryRefs,Artist,Title,Path\n"
+    for s in report.songs {
+        let .Some(issue) = s.issue else { continue }
+        push_csv_field(mut out, issue.label())
+        out.push(",")
+        push_csv_field(mut out, s.db_path)
+        out.push(",")
+        let db_kind = report.db_files[s.db_index].kind
+        push_csv_field(mut out, db_kind.label())
+        out.push(",")
+        out.push("${s.flag},${s.poi_count},${s.list_refs},${s.history_refs},")
+        push_csv_field(mut out, s.author)
+        out.push(",")
+        push_csv_field(mut out, s.title)
+        out.push(",")
+        push_csv_field(mut out, s.resolved_path)
+        out.push("\n")
+    }
+    for e in report.list_entries {
+        if !e.is_dead && !e.is_offline_drive { continue }
+        let label = if e.is_offline_drive {
+            "Offline Drive"
+        } else if e.kind is .HistoryM3u {
+            "Dead History"
+        } else {
+            "Dead List"
+        }
+        push_csv_field(mut out, label)
+        out.push(",")
+        push_csv_field(mut out, e.file_path)
+        out.push(",")
+        push_csv_field(mut out, e.kind.label())
+        out.push(",0,0,0,0,")
+        push_csv_field(mut out, e.artist)
+        out.push(",")
+        push_csv_field(mut out, e.title)
+        out.push(",")
+        push_csv_field(mut out, e.resolved_path)
+        out.push("\n")
+    }
+    out
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "vdj_core"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Env, .Fs]
+    deps: [
+        Dep { name: "xml", source: .Blood },
+    ]
+}

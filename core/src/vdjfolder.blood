@@ -1,0 +1,211 @@
+/// Streaming parser and byte-exact surgical rewriter for VirtualDJ `.vdjfolder` XML files.
+namespace vdj_core
+
+priv const VDJF_CHUNK_BYTES: u64 = 65_536u64
+
+priv fn vdjf_attr_icase(tok: xml.Token, buf: [u8], target: str) -> Option<xml.Attribute> {
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(attr) {
+        let loc = attr.local(buf)
+        if std.bytes.eq_ignore_ascii_case(loc, 0u64, loc.len(), target) {
+            return .Some(attr)
+        }
+    }
+    .None
+}
+
+priv fn process_vdjf_token(
+    tok: xml.Token,
+    buf: [u8],
+    tok_abs_start: u64,
+    tok_abs_end: u64,
+    raw: [u8],
+    file_index: u64,
+    file_path: str,
+    mut next_id: u64,
+    mut depth: u64,
+    mut in_song: bool,
+    mut song_depth: u64,
+    mut cur: ListEntryRef,
+    mut out: Vec<ListEntryRef>,
+) {
+    match tok.kind {
+        .StartTag | .EmptyTag => {
+            let loc = tok.local(buf)
+            let is_song = std.bytes.eq_ignore_ascii_case(loc, 0u64, loc.len(), "song")
+            if !in_song && is_song {
+                let raw_path: str = ""
+                if vdjf_attr_icase(tok, buf, "path") is .Some(a) {
+                    raw_path = a.value(buf)
+                } else if vdjf_attr_icase(tok, buf, "FilePath") is .Some(a) {
+                    raw_path = a.value(buf)
+                }
+                let artist: str = ""
+                if vdjf_attr_icase(tok, buf, "artist") is .Some(a) {
+                    artist = a.value(buf)
+                }
+                let title: str = ""
+                if vdjf_attr_icase(tok, buf, "title") is .Some(a) {
+                    title = a.value(buf)
+                }
+                let resolved = resolve_entry_path(raw_path, file_path)
+                let id = next_id
+                next_id += 1u64
+                let entry = ListEntryRef {
+                    id,
+                    file_index,
+                    file_path: file_path.clone(),
+                    kind: .VdjFolder,
+                    raw_path,
+                    resolved_path: resolved.clone(),
+                    canonical_key: canonical_key(resolved),
+                    span_start: expand_leading_line_ws(raw, tok_abs_start),
+                    span_end: tok_abs_end,
+                    drive_letter: drive_letter_of(resolved) ?? 0u8,
+                    is_uri: is_uri_scheme(resolved),
+                    artist,
+                    title,
+                }
+                if tok.kind is .EmptyTag {
+                    if entry.raw_path != "" {
+                        out.push(move entry)
+                    }
+                } else {
+                    cur = move entry
+                    in_song = true
+                    song_depth = depth
+                }
+            }
+            if tok.kind is .StartTag {
+                depth += 1u64
+            }
+        },
+        .EndTag => {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            if in_song && depth == song_depth {
+                cur.span_end = tok_abs_end
+                if cur.raw_path != "" {
+                    out.push(move cur)
+                }
+                cur = ListEntryRef {
+                    id: 0u64,
+                    file_index,
+                    file_path: "",
+                    kind: .VdjFolder,
+                    raw_path: "",
+                    resolved_path: "",
+                    canonical_key: "",
+                    span_start: 0u64,
+                    span_end: 0u64,
+                }
+                in_song = false
+            }
+        },
+        .Text | .Comment | .Cdata | .Pi | .Declaration => (),
+    }
+}
+
+/// Parses all `<song ... />` entries from a `.vdjfolder` XML file.
+pub fn parse_vdjfolder(
+    raw: [u8],
+    file_index: u64,
+    file_path: str,
+    start_id: u64,
+) -> (Vec<ListEntryRef>, u64) fails { CoreError } {
+    let sc = xml.Scanner.new()
+    let out: Vec<ListEntryRef> = []
+    let next_id = start_id
+    let depth: u64 = 0u64
+    let in_song = false
+    let song_depth: u64 = 0u64
+    let cur = ListEntryRef {
+        id: 0u64,
+        file_index,
+        file_path: "",
+        kind: .VdjFolder,
+        raw_path: "",
+        resolved_path: "",
+        canonical_key: "",
+        span_start: 0u64,
+        span_end: 0u64,
+    }
+    let pos: u64 = 0u64
+    let n = raw.len()
+
+    while pos < n {
+        let end = if n - pos < VDJF_CHUNK_BYTES { n } else { pos + VDJF_CHUNK_BYTES }
+        sc.push(raw[pos..end])
+        pos = end
+        loop {
+            let step = try {
+                sc.next()?
+            } catch {
+                err => fail CoreError.MalformedXml { path: file_path.clone(), detail: "$err" },
+            }
+            match step {
+                .Token { token } => {
+                    let abs_end = sc.offset()
+                    let abs_start = abs_end - (token.end - token.start)
+                    let buf = sc.buffer()
+                    process_vdjf_token(
+                        token, buf, abs_start, abs_end, raw, file_index, file_path,
+                        mut next_id, mut depth, mut in_song, mut song_depth, mut cur, mut out,
+                    )
+                },
+                .NeedMore | .Eof => break,
+            }
+        }
+    }
+
+    sc.finish()
+    loop {
+        let step = try {
+            sc.next()?
+        } catch {
+            err => fail CoreError.MalformedXml { path: file_path.clone(), detail: "$err" },
+        }
+        match step {
+            .Token { token } => {
+                let abs_end = sc.offset()
+                let abs_start = abs_end - (token.end - token.start)
+                let buf = sc.buffer()
+                process_vdjf_token(
+                    token, buf, abs_start, abs_end, raw, file_index, file_path,
+                    mut next_id, mut depth, mut in_song, mut song_depth, mut cur, mut out,
+                )
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+
+    if in_song {
+        fail CoreError.MalformedXml { path: file_path.clone(), detail: "unclosed <song> element" }
+    }
+    (move out, next_id)
+}
+
+/// Surgically removes selected `<song>` spans from a `.vdjfolder` file and verifies XML well-formedness.
+pub fn rewrite_vdjfolder(
+    raw: [u8],
+    entries: [ListEntryRef],
+    remove_flags: [bool],
+    file_path: str,
+) -> Vec<u8> fails { CoreError } {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let cursor: u64 = 0u64
+    for i in 0..entries.len() {
+        if !remove_flags[i] { continue }
+        let s_start = entries[i].span_start
+        let s_end = entries[i].span_end
+        if s_start < cursor || s_end > raw.len() { continue }
+        out.push_bytes(raw[cursor..s_start])
+        cursor = s_end
+    }
+    if cursor < raw.len() {
+        out.push_bytes(raw[cursor..raw.len()])
+    }
+    validate_xml_bytes(out.view_of(), file_path)?
+    move out
+}

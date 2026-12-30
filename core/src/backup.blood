@@ -1,0 +1,332 @@
+/// Timestamped backup creation, JSON manifest tracking, atomic apply, and 1-click restore.
+namespace vdj_core
+
+priv struct StagedWrite {
+    original_path: str
+    backup_rel_path: str
+    original_bytes: Vec<u8>
+    new_bytes: Vec<u8>
+    removed_count: u64
+    tombstoned_count: u64
+}
+
+/// Converts an RFC-3339 UTC timestamp into a Windows-safe directory suffix.
+priv fn sanitize_timestamp(rfc3339: str) -> str {
+    let out: str = ""
+    for i in 0..rfc3339.len() {
+        let b = rfc3339.byte(i)
+        if b == ':' || b == '.' {
+            out.push_byte('-')
+        } else if b < 128u8 && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == 'T' || b == 'Z') {
+            out.push_byte(b)
+        }
+    }
+    if out == "" { "unknown" } else { out }
+}
+
+/// Returns the default backup root directory for `primary_home`.
+pub fn backup_root_for(primary_home: str) -> str {
+    if primary_home == "" {
+        BACKUP_FOLDER_NAME
+    } else {
+        join_path(primary_home, BACKUP_FOLDER_NAME)
+    }
+}
+
+priv fn io_err(path: str, err: std.sys.IoError) -> CoreError {
+    CoreError.Io { path: path.clone(), detail: "$err" }
+}
+
+/// Executes `plan`: checks VDJ is closed, stages & XML-validates every edit in memory first,
+/// writes timestamped originals + `manifest.json`, then atomically replaces each target file.
+pub fn apply_plan(
+    report: ScanReport,
+    plan: CleanPlan,
+    version: str,
+    allow_while_running: bool,
+) -> CleanResult needs { std.sys.Fs, std.sys.Clock, PlatformProbe } fails { CoreError } {
+    if !allow_while_running && PlatformProbe.is_vdj_running() {
+        fail CoreError.VdjRunning
+    }
+    if plan.total_changes() == 0u64 || plan.files.len() == 0u64 {
+        fail CoreError.NoFilesSelected
+    }
+
+    let staged: Vec<StagedWrite> = []
+    let next_idx: u64 = 1u64
+
+    // Stage and validate all database.xml rewrites before touching disk.
+    for db_idx in 0..report.db_files.len() {
+        let db_songs: Vec<SongRecord> = []
+        let db_acts: Vec<SongAction> = []
+        let rem: u64 = 0u64
+        let tomb: u64 = 0u64
+        for s_idx in 0..report.songs.len() {
+            if report.songs[s_idx].db_index != db_idx { continue }
+            let act = plan.song_actions[s_idx]
+            match act {
+                .Remove => rem += 1u64,
+                .Tombstone => tomb += 1u64,
+                .Keep => (),
+            }
+            db_songs.push(clone_song_meta(report.songs[s_idx]))
+            db_acts.push(act)
+        }
+        if rem == 0u64 && tomb == 0u64 { continue }
+        let db_path = report.db_files[db_idx].path.clone()
+        let raw = try {
+            std.sys.Fs.read(db_path)?
+        } catch {
+            e => fail io_err(db_path.clone(), e),
+        }
+        let rewritten = rewrite_database_xml(raw.view_of(), db_songs.view_of(), db_acts.view_of(), db_path)?
+        let rel = join_path("files", safe_backup_leaf(next_idx, db_path))
+        next_idx += 1u64
+        staged.push(StagedWrite {
+            original_path: move db_path,
+            backup_rel_path: move rel,
+            original_bytes: move raw,
+            new_bytes: move rewritten,
+            removed_count: rem,
+            tombstoned_count: tomb,
+        })
+    }
+
+    // Stage and validate all .vdjfolder and .m3u rewrites before touching disk.
+    for f_idx in 0..report.list_files.len() {
+        let f_entries: Vec<ListEntryRef> = []
+        let f_remove: Vec<bool> = []
+        let rem: u64 = 0u64
+        for e_idx in 0..report.list_entries.len() {
+            if report.list_entries[e_idx].file_index != f_idx { continue }
+            let rm = plan.list_remove[e_idx]
+            if rm { rem += 1u64 }
+            f_entries.push(clone_list_meta(report.list_entries[e_idx]))
+            f_remove.push(rm)
+        }
+        if rem == 0u64 { continue }
+        let f_path = report.list_files[f_idx].path.clone()
+        let raw = try {
+            std.sys.Fs.read(f_path)?
+        } catch {
+            e => fail io_err(f_path.clone(), e),
+        }
+        let rewritten = match report.list_files[f_idx].kind {
+            .VdjFolder => rewrite_vdjfolder(raw.view_of(), f_entries.view_of(), f_remove.view_of(), f_path)?,
+            .PlaylistM3u | .HistoryM3u => rewrite_m3u(raw.view_of(), f_entries.view_of(), f_remove.view_of()),
+            .MainDb | .DriveDb => continue,
+        }
+        let rel = join_path("files", safe_backup_leaf(next_idx, f_path))
+        next_idx += 1u64
+        staged.push(StagedWrite {
+            original_path: move f_path,
+            backup_rel_path: move rel,
+            original_bytes: move raw,
+            new_bytes: move rewritten,
+            removed_count: rem,
+            tombstoned_count: 0u64,
+        })
+    }
+
+    if staged.len() == 0u64 {
+        fail CoreError.NoFilesSelected
+    }
+
+    let now = std.sys.Clock.wall()
+    let rfc = std.time.format_rfc3339(now)
+    let stamp = sanitize_timestamp(rfc)
+    let root = backup_root_for(report.primary_home)
+    let backup_dir = join_path(root, "backup-$stamp")
+    let files_dir = join_path(backup_dir, "files")
+    try {
+        std.sys.Fs.make_dir_all(files_dir)?
+    } catch {
+        e => fail io_err(files_dir.clone(), e),
+    }
+
+    let manifest_entries: Vec<BackupEntry> = []
+    for item in staged {
+        let bpath = join_path(backup_dir, item.backup_rel_path)
+        try {
+            std.sys.Fs.write_atomic(bpath, item.original_bytes.view_of())?
+        } catch {
+            e => fail io_err(bpath.clone(), e),
+        }
+        manifest_entries.push(BackupEntry {
+            original_path: item.original_path.clone(),
+            backup_rel_path: item.backup_rel_path.clone(),
+            original_size: item.original_bytes.len(),
+            removed_count: item.removed_count,
+            tombstoned_count: item.tombstoned_count,
+        })
+    }
+
+    let created_unix_s = now.ns / 1_000_000_000i64
+    let manifest = BackupManifest {
+        version: version.clone(),
+        timestamp: move rfc,
+        created_unix_s,
+        db_removed: plan.db_remove_count,
+        db_tombstoned: plan.db_tombstone_count,
+        list_removed: plan.list_remove_count,
+        history_removed: plan.history_remove_count,
+        files: move manifest_entries,
+    }
+    let manifest_json = std.json.encode(manifest)
+    let manifest_path = join_path(backup_dir, "manifest.json")
+    try {
+        std.sys.Fs.write_atomic(manifest_path, manifest_json)?
+    } catch {
+        e => fail io_err(manifest_path.clone(), e),
+    }
+
+    let modified: u64 = 0u64
+    for item in staged {
+        try {
+            std.sys.Fs.write_atomic(item.original_path, item.new_bytes.view_of())?
+        } catch {
+            e => fail io_err(item.original_path.clone(), e),
+        }
+        modified += 1u64
+    }
+
+    CleanResult {
+        backup_dir: move backup_dir,
+        files_modified: modified,
+        db_removed: plan.db_remove_count,
+        db_tombstoned: plan.db_tombstone_count,
+        list_removed: plan.list_remove_count,
+        history_removed: plan.history_remove_count,
+    }
+}
+
+/// Minimal metadata clone for passing per-file song spans to `rewrite_database_xml`.
+priv fn clone_song_meta(s: SongRecord) -> SongRecord {
+    SongRecord {
+        id: s.id,
+        db_index: s.db_index,
+        db_path: s.db_path.clone(),
+        raw_path: "",
+        resolved_path: "",
+        canonical_key: "",
+        block_start: s.block_start,
+        block_end: s.block_end,
+        open_start: s.open_start,
+        open_end: s.open_end,
+        flag_val_start: s.flag_val_start,
+        flag_val_end: s.flag_val_end,
+        has_flag_attr: s.has_flag_attr,
+        flag: s.flag,
+    }
+}
+
+/// Minimal metadata clone for passing per-file list spans to `rewrite_vdjfolder` / `rewrite_m3u`.
+priv fn clone_list_meta(e: ListEntryRef) -> ListEntryRef {
+    ListEntryRef {
+        id: e.id,
+        file_index: e.file_index,
+        file_path: e.file_path.clone(),
+        kind: e.kind,
+        raw_path: "",
+        resolved_path: "",
+        canonical_key: "",
+        span_start: e.span_start,
+        span_end: e.span_end,
+    }
+}
+
+/// Lists all valid backups under `backup_root`, sorted newest-first.
+pub fn list_backups(backup_root: str) -> Vec<BackupInfo> needs { std.sys.Fs } {
+    let out: Vec<BackupInfo> = []
+    let exists = try {
+        std.sys.Fs.exists(backup_root)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    if !exists { return out }
+    let entries = try {
+        std.sys.Fs.list(backup_root)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        let dir = join_path(backup_root, entry.name)
+        let manifest_path = join_path(dir, "manifest.json")
+        let text = try {
+            std.sys.Fs.read_text(manifest_path)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let manifest = try {
+            std.json.decode<BackupManifest>(text)?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        out.push(BackupInfo { dir: move dir, manifest: move manifest })
+    }
+    out.sort_by { a, b =>
+        let c = b.manifest.created_unix_s.cmp(a.manifest.created_unix_s)
+        if c is .Equal {
+            b.manifest.timestamp.cmp(a.manifest.timestamp)
+        } else {
+            c
+        }
+    }
+    out
+}
+
+/// Atomically restores every file recorded in `backup_dir\manifest.json`.
+/// Verifies all backup payloads exist before overwriting any destination file.
+pub fn restore_backup(
+    backup_dir: str,
+    allow_while_running: bool,
+) -> u64 needs { std.sys.Fs, PlatformProbe } fails { CoreError } {
+    if !allow_while_running && PlatformProbe.is_vdj_running() {
+        fail CoreError.VdjRunning
+    }
+    let manifest_path = join_path(backup_dir, "manifest.json")
+    let text = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail CoreError.BackupInvalid { path: backup_dir.clone(), detail: "I/O error ($kind) reading $path" },
+        std.Malformed { at } => fail CoreError.BackupInvalid { path: backup_dir.clone(), detail: "Invalid UTF-8 in manifest at byte $at" },
+    }
+    let manifest = try {
+        std.json.decode<BackupManifest>(text)?
+    } catch {
+        e => fail CoreError.BackupInvalid { path: backup_dir.clone(), detail: e.format() },
+    }
+
+    let payloads: Vec<(str, Vec<u8>)> = []
+    for entry in manifest.files {
+        let src = join_path(backup_dir, entry.backup_rel_path)
+        let bytes = try {
+            std.sys.Fs.read(src)?
+        } catch {
+            e => fail CoreError.BackupInvalid { path: src.clone(), detail: "$e" },
+        }
+        payloads.push((entry.original_path.clone(), move bytes))
+    }
+
+    let restored: u64 = 0u64
+    for i in 0..payloads.len() {
+        let dest = payloads[i].0.clone()
+        let pdir = parent_dir(dest)
+        if pdir != "" {
+            try {
+                std.sys.Fs.make_dir_all(pdir)?
+            } catch {
+                e => fail io_err(pdir.clone(), e),
+            }
+        }
+        try {
+            std.sys.Fs.write_atomic(dest, payloads[i].1.view_of())?
+        } catch {
+            e => fail io_err(dest.clone(), e),
+        }
+        restored += 1u64
+    }
+    restored
+}

@@ -1,0 +1,501 @@
+/// GUI application state, messages, filtering helpers, and effectful message handler.
+namespace vdj_cleaner
+
+/// Rows rendered per page in the inspection table for smooth 60 FPS on large libraries.
+pub const PAGE_SIZE: u64 = 150u64
+
+/// Active inspection tab in the right-hand results panel.
+@derive(Copy, Eq, Show)
+pub enum ActiveTab {
+    AllIssues
+    Missing
+    HiddenGhosts
+    ListsAndHistory
+    NetSearch
+    OfflineDrives
+}
+
+/// Active modal dialog overlay.
+@derive(Copy, Eq, Show)
+pub enum ModalKind {
+    None
+    ConfirmClean
+    Backups
+    ConfirmRestore { idx: u64 }
+}
+
+/// Messages dispatched by UI controls.
+@derive(Eq)
+pub enum Msg {
+    Rescan
+    AddFolder
+    CheckVdjStatus
+    SelectTab(u64)
+    SearchChanged(str)
+    ToggleCleanMissing
+    ToggleCleanHidden
+    ToggleCleanLists
+    SetHistoryMode(u64)
+    SetNetSearchMode(u64)
+    ToggleRetiredDrive(u8)
+    ToggleExcludeDb(u64)
+    ToggleSongSelect(u64)
+    ToggleListSelect(u64)
+    SelectAllVisible
+    DeselectAllVisible
+    PrevPage
+    NextPage
+    OpenConfirmClean
+    ExecuteClean
+    OpenBackups
+    RevealBackup(u64)
+    AskRestoreBackup(u64)
+    ConfirmRestoreBackup(u64)
+    OpenBackupRoot
+    ExportReport
+    CloseModal
+}
+
+/// Flattened reference to a visible issue row inside the current tab/search view.
+@derive(Copy, Eq)
+pub enum RowRef {
+    SongRow { index: u64 }
+    ListRow { index: u64 }
+}
+
+/// Root UI model owned by `ui.app.run`.
+pub struct AppState {
+    pub extra_dirs: Vec<str>
+    pub report: vdj_core.ScanReport
+    pub options: vdj_core.CleanupOptions
+    pub deselected_songs: Set<u64>
+    pub deselected_lists: Set<u64>
+    pub plan: vdj_core.CleanPlan
+    pub tab: ActiveTab = .AllIssues
+    pub search_query: str = ""
+    pub page: u64 = 0u64
+    pub modal: ModalKind = .None
+    pub backups: Vec<vdj_core.BackupInfo> = []
+    pub status_msg: str = "Ready — review findings and click Backup & Clean Selected."
+    pub status_is_error: bool = false
+}
+
+/// Converts a tab index (`0..=5`) into an `ActiveTab`.
+pub fn tab_from_index(idx: u64) -> ActiveTab {
+    match idx {
+        1u64 => .Missing,
+        2u64 => .HiddenGhosts,
+        3u64 => .ListsAndHistory,
+        4u64 => .NetSearch,
+        5u64 => .OfflineDrives,
+        _ => .AllIssues,
+    }
+}
+
+/// Converts an `ActiveTab` to its tab-strip index.
+pub fn tab_to_index(tab: ActiveTab) -> u64 {
+    match tab {
+        .AllIssues => 0u64,
+        .Missing => 1u64,
+        .HiddenGhosts => 2u64,
+        .ListsAndHistory => 3u64,
+        .NetSearch => 4u64,
+        .OfflineDrives => 5u64,
+    }
+}
+
+/// Converts a `HistoryMode` to its segmented-control index.
+pub fn history_mode_index(mode: vdj_core.HistoryMode) -> u64 {
+    match mode {
+        .PruneAll => 0u64,
+        .TombstoneKeepHistory => 1u64,
+        .SkipHistory => 2u64,
+    }
+}
+
+/// Converts a `NetSearchMode` to its segmented-control index.
+pub fn netsearch_mode_index(mode: vdj_core.NetSearchMode) -> u64 {
+    match mode {
+        .Keep => 0u64,
+        .HiddenOnly => 1u64,
+        .All => 2u64,
+    }
+}
+
+/// Rebuilds `state.plan` from current scan report, options, and deselections.
+pub fn recompute_plan(mut s: AppState) {
+    s.plan = vdj_core.build_plan(s.report, s.options, s.deselected_songs, s.deselected_lists)
+}
+
+/// Initializes `AppState` by scanning discovered VirtualDJ directories and existing backups.
+pub fn init_app_state(move extra_dirs: Vec<str>) -> AppState needs { std.sys.Env, std.sys.Fs, vdj_core.PlatformProbe } {
+    let report = vdj_core.run_scan(extra_dirs.view_of())
+    let options = vdj_core.CleanupOptions.defaults()
+    let deselected_songs = Set.new<u64>()
+    let deselected_lists = Set.new<u64>()
+    let plan = vdj_core.build_plan(report, options, deselected_songs, deselected_lists)
+    let backups = vdj_core.list_backups(vdj_core.backup_root_for(report.primary_home))
+    let status_msg = if report.vdj_running {
+        "VirtualDJ is currently running — close it before cleaning."
+    } else if report.db_files.len() == 0u64 {
+        "No VirtualDJ database found automatically — click Add Folder to pick one."
+    } else {
+        "Scanned ${report.total_songs} songs across ${report.db_files.len()} database(s)."
+    }
+    let status_is_error = report.vdj_running
+    AppState {
+        extra_dirs: move extra_dirs,
+        report,
+        options,
+        deselected_songs,
+        deselected_lists,
+        plan,
+        backups,
+        status_msg,
+        status_is_error,
+    }
+}
+
+/// True when a `SongRecord` matches the active tab and search query.
+pub fn song_matches_filter(s: vdj_core.SongRecord, tab: ActiveTab, query: str) -> bool {
+    let .Some(issue) = s.issue else { return false }
+    let tab_ok = match tab {
+        .AllIssues => true,
+        .Missing => issue is .MissingLocal,
+        .HiddenGhosts => issue is .HiddenRemoved,
+        .ListsAndHistory => false,
+        .NetSearch => issue is .NetSearchGhost,
+        .OfflineDrives => issue is .OfflineDrive,
+    }
+    if !tab_ok { return false }
+    if query == "" { return true }
+    vdj_core.contains_ignore_ascii_case(s.resolved_path, query)
+        || vdj_core.contains_ignore_ascii_case(s.author, query)
+        || vdj_core.contains_ignore_ascii_case(s.title, query)
+        || vdj_core.contains_ignore_ascii_case(s.db_path, query)
+}
+
+/// True when a `ListEntryRef` matches the active tab and search query.
+pub fn list_matches_filter(e: vdj_core.ListEntryRef, tab: ActiveTab, query: str) -> bool {
+    if !e.is_dead && !e.is_offline_drive { return false }
+    let tab_ok = match tab {
+        .AllIssues => true,
+        .ListsAndHistory => e.is_dead,
+        .OfflineDrives => e.is_offline_drive,
+        .Missing | .HiddenGhosts | .NetSearch => false,
+    }
+    if !tab_ok { return false }
+    if query == "" { return true }
+    vdj_core.contains_ignore_ascii_case(e.resolved_path, query)
+        || vdj_core.contains_ignore_ascii_case(e.artist, query)
+        || vdj_core.contains_ignore_ascii_case(e.title, query)
+        || vdj_core.contains_ignore_ascii_case(e.file_path, query)
+}
+
+/// Collects all visible row references for the active tab and search filter.
+pub fn collect_visible_rows(s: AppState) -> Vec<RowRef> {
+    let out: Vec<RowRef> = []
+    for i in 0..s.report.songs.len() {
+        if song_matches_filter(s.report.songs[i], s.tab, s.search_query) {
+            out.push(.SongRow { index: i })
+        }
+    }
+    for i in 0..s.report.list_entries.len() {
+        if list_matches_filter(s.report.list_entries[i], s.tab, s.search_query) {
+            out.push(.ListRow { index: i })
+        }
+    }
+    out
+}
+
+priv fn toggle_u64(mut set: Set<u64>, val: u64) {
+    if !set.remove(val) {
+        let _ = set.insert(val)
+    }
+}
+
+priv fn toggle_retired_drive(mut s: AppState, letter: u8) {
+    let target = vdj_core.ascii_upper_byte(letter)
+    let next: Vec<u8> = []
+    let removed = false
+    for d in s.options.retired_drives {
+        if d == target {
+            removed = true
+        } else {
+            next.push(d)
+        }
+    }
+    if !removed {
+        next.push(target)
+    }
+    s.options.retired_drives = move next
+    recompute_plan(mut s)
+}
+
+priv fn toggle_excluded_db(mut s: AppState, db_idx: u64) {
+    if db_idx >= s.report.db_files.len() { return }
+    let path = s.report.db_files[db_idx].path.clone()
+    let next: Vec<str> = []
+    let removed = false
+    for p in s.options.excluded_dbs {
+        if p == path {
+            removed = true
+        } else {
+            next.push(p.clone())
+        }
+    }
+    if !removed {
+        next.push(move path)
+    }
+    s.options.excluded_dbs = move next
+    recompute_plan(mut s)
+}
+
+priv fn rescan_into(mut s: AppState, msg: str) needs { std.sys.Env, std.sys.Fs, vdj_core.PlatformProbe } {
+    s.report = vdj_core.run_scan(s.extra_dirs.view_of())
+    s.deselected_songs = Set.new<u64>()
+    s.deselected_lists = Set.new<u64>()
+    s.page = 0u64
+    s.backups = vdj_core.list_backups(vdj_core.backup_root_for(s.report.primary_home))
+    recompute_plan(mut s)
+    if s.report.vdj_running {
+        s.status_msg = "VirtualDJ is running — close it before cleaning."
+        s.status_is_error = true
+    } else {
+        s.status_msg = msg.clone()
+        s.status_is_error = false
+    }
+}
+
+/// Applies one UI `Msg` to `AppState`.
+pub fn handle_msg(
+    mut s: AppState,
+    move msg: Msg,
+    mut _cmds: ui.Cmds<Msg>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, vdj_core.PlatformProbe, ui.desktop.Host } {
+    match move msg {
+        .Rescan => {
+            rescan_into(mut s, "Rescan complete.")
+        },
+        .AddFolder => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Select VirtualDJ folder"),
+                prompt: .Some("Add Folder"),
+                can_choose_files: false,
+                can_choose_directories: true,
+                allows_multiple: false,
+            }
+            try {
+                if ui.desktop.open_files(opts)? is .Some(paths) && paths.len() > 0u64 {
+                    let chosen = paths[0u64].clone()
+                    s.extra_dirs.push(move chosen)
+                    rescan_into(mut s, "Added folder and rescanned.")
+                }
+            } catch {
+                e => {
+                    s.status_msg = "Could not open folder picker: $e"
+                    s.status_is_error = true
+                },
+            }
+        },
+        .CheckVdjStatus => {
+            s.report.vdj_running = vdj_core.PlatformProbe.is_vdj_running()
+            if s.report.vdj_running {
+                s.status_msg = "VirtualDJ is still running — close it before cleaning."
+                s.status_is_error = true
+            } else {
+                s.status_msg = "VirtualDJ is closed — safe to clean."
+                s.status_is_error = false
+            }
+        },
+        .SelectTab(idx) => {
+            s.tab = tab_from_index(idx)
+            s.page = 0u64
+        },
+        .SearchChanged(text) => {
+            s.search_query = move text
+            s.page = 0u64
+        },
+        .ToggleCleanMissing => {
+            s.options.clean_missing = !s.options.clean_missing
+            recompute_plan(mut s)
+        },
+        .ToggleCleanHidden => {
+            s.options.clean_hidden_flag = !s.options.clean_hidden_flag
+            recompute_plan(mut s)
+        },
+        .ToggleCleanLists => {
+            s.options.clean_dead_lists = !s.options.clean_dead_lists
+            recompute_plan(mut s)
+        },
+        .SetHistoryMode(idx) => {
+            s.options.history_mode = match idx {
+                1u64 => .TombstoneKeepHistory,
+                2u64 => .SkipHistory,
+                _ => .PruneAll,
+            }
+            recompute_plan(mut s)
+        },
+        .SetNetSearchMode(idx) => {
+            s.options.netsearch_mode = match idx {
+                1u64 => .HiddenOnly,
+                2u64 => .All,
+                _ => .Keep,
+            }
+            recompute_plan(mut s)
+        },
+        .ToggleRetiredDrive(letter) => {
+            toggle_retired_drive(mut s, letter)
+        },
+        .ToggleExcludeDb(db_idx) => {
+            toggle_excluded_db(mut s, db_idx)
+        },
+        .ToggleSongSelect(id) => {
+            toggle_u64(mut s.deselected_songs, id)
+            recompute_plan(mut s)
+        },
+        .ToggleListSelect(id) => {
+            toggle_u64(mut s.deselected_lists, id)
+            recompute_plan(mut s)
+        },
+        .SelectAllVisible => {
+            let vis = collect_visible_rows(s)
+            for row in vis {
+                match row {
+                    .SongRow { index } => { let _ = s.deselected_songs.remove(s.report.songs[index].id) },
+                    .ListRow { index } => { let _ = s.deselected_lists.remove(s.report.list_entries[index].id) },
+                }
+            }
+            recompute_plan(mut s)
+        },
+        .DeselectAllVisible => {
+            let vis = collect_visible_rows(s)
+            for row in vis {
+                match row {
+                    .SongRow { index } => { let _ = s.deselected_songs.insert(s.report.songs[index].id) },
+                    .ListRow { index } => { let _ = s.deselected_lists.insert(s.report.list_entries[index].id) },
+                }
+            }
+            recompute_plan(mut s)
+        },
+        .PrevPage => {
+            if s.page > 0u64 {
+                s.page -= 1u64
+            }
+        },
+        .NextPage => {
+            let total = collect_visible_rows(s).len()
+            let max_page = if total == 0u64 { 0u64 } else { (total - 1u64) / PAGE_SIZE }
+            if s.page < max_page {
+                s.page += 1u64
+            }
+        },
+        .OpenConfirmClean => {
+            s.report.vdj_running = vdj_core.PlatformProbe.is_vdj_running()
+            if s.report.vdj_running {
+                s.status_msg = "Close VirtualDJ before cleaning."
+                s.status_is_error = true
+            } else if s.plan.total_changes() > 0u64 {
+                s.modal = .ConfirmClean
+            }
+        },
+        .ExecuteClean => {
+            s.modal = .None
+            try {
+                let res = vdj_core.apply_plan(s.report, s.plan, APP_VERSION, false)?
+                let summary = "Cleaned ${res.files_modified} file(s): -${res.db_removed} DB, ~${res.db_tombstoned} tombstoned, -${res.list_removed} list, -${res.history_removed} history. Backup saved."
+                rescan_into(mut s, summary)
+            } catch {
+                err => {
+                    s.status_msg = "Clean failed: $err"
+                    s.status_is_error = true
+                },
+            }
+        },
+        .OpenBackups => {
+            s.backups = vdj_core.list_backups(vdj_core.backup_root_for(s.report.primary_home))
+            s.modal = .Backups
+        },
+        .RevealBackup(idx) => {
+            if idx < s.backups.len() {
+                let dir = s.backups[idx].dir.clone()
+                try {
+                    ui.desktop.reveal_file(dir)?
+                } catch {
+                    e => {
+                        s.status_msg = "Could not reveal backup: $e"
+                        s.status_is_error = true
+                    },
+                }
+            }
+        },
+        .AskRestoreBackup(idx) => {
+            if idx < s.backups.len() {
+                s.modal = .ConfirmRestore { idx }
+            }
+        },
+        .ConfirmRestoreBackup(idx) => {
+            if idx >= s.backups.len() {
+                s.modal = .Backups
+                return
+            }
+            let dir = s.backups[idx].dir.clone()
+            s.modal = .None
+            try {
+                let restored = vdj_core.restore_backup(dir, false)?
+                rescan_into(mut s, "Restored $restored file(s) from backup.")
+            } catch {
+                err => {
+                    s.status_msg = "Restore failed: $err"
+                    s.status_is_error = true
+                },
+            }
+        },
+        .OpenBackupRoot => {
+            let root = vdj_core.backup_root_for(s.report.primary_home)
+            try {
+                ui.desktop.reveal_file(root)?
+            } catch {
+                e => {
+                    s.status_msg = "Could not open backup folder: $e"
+                    s.status_is_error = true
+                },
+            }
+        },
+        .ExportReport => {
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Export Audit Report"),
+                prompt: .Some("Save Report"),
+                default_name: .Some("vdj-audit-report.csv"),
+                allowed_extensions: ["csv", "txt"],
+            }
+            try {
+                if ui.desktop.save_file(opts)? is .Some(dest) && dest != "" {
+                    let body = if vdj_core.ends_with_ignore_ascii_case(dest, ".txt") {
+                        vdj_core.format_report_text(s.report, s.plan)
+                    } else {
+                        vdj_core.format_report_csv(s.report)
+                    }
+                    try {
+                        std.sys.Fs.write_atomic(dest, body)?
+                        s.status_msg = "Report exported to $dest"
+                        s.status_is_error = false
+                    } catch {
+                        std.sys.IoError { kind, path } => {
+                            s.status_msg = "Failed to export $path ($kind)"
+                            s.status_is_error = true
+                        },
+                    }
+                }
+            } catch {
+                e => {
+                    s.status_msg = "Save dialog failed: $e"
+                    s.status_is_error = true
+                },
+            }
+        },
+        .CloseModal => {
+            s.modal = .None
+        },
+    }
+}

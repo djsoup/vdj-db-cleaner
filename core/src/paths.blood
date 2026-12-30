@@ -1,0 +1,238 @@
+/// Windows path normalization, drive-letter extraction, URI detection, and per-drive resolution.
+namespace vdj_core
+
+/// Uppercases an ASCII byte `'a'..'z'`.
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - ('a' - 'A') } else { b }
+}
+
+/// True when `b` is an ASCII letter.
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// True when `b` is a path separator (`\` or `/`).
+priv fn is_sep(b: u8) -> bool {
+    b == '\\' || b == '/'
+}
+
+/// Returns true if `p` starts with `prefix` ignoring ASCII case.
+pub fn starts_with_ignore_ascii_case(p: str, prefix: str) -> bool {
+    if p.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(p.byte(i)) != std.text.ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `p` ends with `suffix` ignoring ASCII case.
+pub fn ends_with_ignore_ascii_case(p: str, suffix: str) -> bool {
+    if p.len() < suffix.len() { return false }
+    let start = p.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if std.text.ascii_lower(p.byte(start + i)) != std.text.ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true for `netsearch://` streaming URLs used by VirtualDJ online catalogs.
+pub fn is_netsearch_path(p: str) -> bool {
+    starts_with_ignore_ascii_case(p.trim(), "netsearch://")
+}
+
+/// Returns true for virtual, cloud, or network URI schemes that are not local disk files.
+pub fn is_uri_scheme(p: str) -> bool {
+    let t = p.trim()
+    if starts_with_ignore_ascii_case(t, "netsearch://") { return true }
+    if starts_with_ignore_ascii_case(t, "search://") { return true }
+    if starts_with_ignore_ascii_case(t, "http://") { return true }
+    if starts_with_ignore_ascii_case(t, "https://") { return true }
+    if starts_with_ignore_ascii_case(t, "spotify://") { return true }
+    if starts_with_ignore_ascii_case(t, "tidal://") { return true }
+    if starts_with_ignore_ascii_case(t, "beatport://") { return true }
+    if starts_with_ignore_ascii_case(t, "beatsource://") { return true }
+    if starts_with_ignore_ascii_case(t, "soundcloud://") { return true }
+    if starts_with_ignore_ascii_case(t, "deezer://") { return true }
+    if starts_with_ignore_ascii_case(t, "applemusic://") { return true }
+    if starts_with_ignore_ascii_case(t, "virtualfolder://") { return true }
+    false
+}
+
+/// Returns true if `p` starts with a UNC prefix (`\\server\share` or `//server/share`).
+pub fn is_unc_path(p: str) -> bool {
+    let t = p.trim()
+    t.len() >= 2u64 && is_sep(t.byte(0u64)) && is_sep(t.byte(1u64))
+}
+
+/// Extracts uppercase ASCII drive letter `'A'..'Z'` from `X:\...` or `X:/...` (or `\\?\X:\...`).
+pub fn drive_letter_of(p: str) -> Option<u8> {
+    let t = p.trim()
+    if t.len() >= 3u64 && is_ascii_alpha(t.byte(0u64)) && t.byte(1u64) == ':' && is_sep(t.byte(2u64)) {
+        return .Some(ascii_upper_byte(t.byte(0u64)))
+    }
+    if t.len() >= 2u64 && is_ascii_alpha(t.byte(0u64)) && t.byte(1u64) == ':' {
+        return .Some(ascii_upper_byte(t.byte(0u64)))
+    }
+    if t.len() >= 7u64 && t.starts_with(r"\\?\") && is_ascii_alpha(t.byte(4u64)) && t.byte(5u64) == ':' {
+        return .Some(ascii_upper_byte(t.byte(4u64)))
+    }
+    .None
+}
+
+/// Bitmask bit corresponding to uppercase drive letter `'A'..'Z'`.
+pub fn drive_bit(letter: u8) -> u32 {
+    let u = ascii_upper_byte(letter)
+    if u >= 'A' && u <= 'Z' {
+        1u32 << (u - 'A').to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// True when `letter` is marked mounted in `mask`.
+pub fn is_drive_mounted(mask: u32, letter: u8) -> bool {
+    let b = drive_bit(letter)
+    b != 0u32 && (mask & b) != 0u32
+}
+
+/// Returns the parent directory of `path` using either `\` or `/` separators.
+pub fn parent_dir(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if is_sep(path.byte(i)) {
+            if i == 0u64 {
+                return path[0u64..1u64].to_owned()
+            }
+            if i == 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == ':' {
+                return path[0u64..3u64].to_owned()
+            }
+            return path[0u64..i].to_owned()
+        }
+    }
+    ""
+}
+
+/// Returns the leaf filename component after the last `\` or `/`.
+pub fn file_name_of(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if is_sep(path.byte(i)) {
+            return path[i + 1u64..n].to_owned()
+        }
+    }
+    path.clone()
+}
+
+/// Joins `dir` and `child` with the separator style already present in `dir` (defaulting to `\`).
+pub fn join_path(dir: str, child: str) -> str {
+    if dir == "" { return child.clone() }
+    if child == "" { return dir.clone() }
+    let use_backslash = dir.contains("\\") || drive_letter_of(dir) is .Some(_)
+    let sep: str = if use_backslash { "\\" } else { "/" }
+    let out = dir.clone()
+    let last = dir.byte(dir.len() - 1u64)
+    if !is_sep(last) {
+        out.push(sep)
+    }
+    if is_sep(child.byte(0u64)) {
+        out.push(child[1u64..child.len()].to_owned())
+    } else {
+        out.push(child)
+    }
+    out
+}
+
+/// Resolves an entry path relative to the `database.xml`, `.vdjfolder`, or `.m3u` that holds it.
+///
+/// External-drive databases (`X:\VirtualDJ\database.xml`) commonly store root-relative paths
+/// such as `\Music\Song.mp3`, which must resolve to `X:\Music\Song.mp3`.
+pub fn resolve_entry_path(raw_path: str, source_file_path: str) -> str {
+    let t = raw_path.trim()
+    if t == "" { return "" }
+    if is_uri_scheme(t) || is_unc_path(t) {
+        return t
+    }
+    if drive_letter_of(t) is .Some(_) {
+        return t
+    }
+    if is_sep(t.byte(0u64)) {
+        if drive_letter_of(source_file_path) is .Some(drv) && drv < 128u8 {
+            let out: str = ""
+            out.push_byte(drv)
+            out.push(":")
+            out.push(t)
+            return out
+        }
+        return t
+    }
+    let base = parent_dir(source_file_path)
+    if base == "" { t } else { join_path(base, t) }
+}
+
+/// Normalizes a resolved path into a Windows case-insensitive canonical lookup key.
+/// Converts `/` to `\`, strips trailing whitespace and non-root trailing `\`, and lowercases ASCII.
+pub fn canonical_key(resolved_path: str) -> str {
+    let t = resolved_path.trim()
+    if t == "" { return "" }
+    if is_uri_scheme(t) {
+        return std.text.ascii_lower_str(t)
+    }
+    let norm = t.replace("/", "\\")
+    // Strip trailing backslashes except for roots like `C:\` or `\`
+    while norm.len() > 3u64 && norm.byte(norm.len() - 1u64) == '\\' {
+        norm = norm[0u64..norm.len() - 1u64].to_owned()
+    }
+    if norm.len() == 2u64 && is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':' {
+        return std.text.ascii_lower_str(norm)
+    }
+    std.text.ascii_lower_str(norm)
+}
+
+/// True when `p` looks like a `.vdjfolder` file.
+pub fn is_vdjfolder_name(name: str) -> bool {
+    ends_with_ignore_ascii_case(name, ".vdjfolder")
+}
+
+/// True when `p` looks like an `.m3u` or `.m3u8` file.
+pub fn is_m3u_name(name: str) -> bool {
+    ends_with_ignore_ascii_case(name, ".m3u") || ends_with_ignore_ascii_case(name, ".m3u8")
+}
+
+/// Sanitizes a filename stem to ASCII-safe characters for backup copies.
+pub fn safe_backup_leaf(index: u64, original_path: str) -> str {
+    let leaf = file_name_of(original_path)
+    let out: str = ""
+    std.text.push_u64_pad_start(mut out, index, 4u64, std.text.Char(48))
+    out.push("_")
+    let count: u64 = 0u64
+    for i in 0..leaf.len() {
+        if count >= 48u64 { break }
+        let b = leaf.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_'
+        if ok && b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push("_")
+        }
+        count += 1u64
+    }
+    out
+}
+
+/// True when `needle` appears inside `haystack` ignoring ASCII case.
+pub fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
+    if needle == "" { return true }
+    let hl = std.text.ascii_lower_str(haystack)
+    let nl = std.text.ascii_lower_str(needle)
+    hl.contains(nl)
+}

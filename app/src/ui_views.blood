@@ -1,0 +1,582 @@
+/// Dark-studio desktop GUI built on `pkg/ui` and `ui.kit`.
+namespace vdj_cleaner
+
+priv const TAB_LABELS: [str; 6] = [
+    "All Issues",
+    "Missing",
+    "Hidden Flag=1",
+    "Lists & History",
+    "NetSearch",
+    "Offline Drives",
+]
+
+priv const HISTORY_LABELS: [str; 3] = ["Prune", "Tombstone", "Skip"]
+priv const NETSEARCH_LABELS: [str; 3] = ["Keep", "Hidden", "All"]
+
+priv fn display_song_title(s: vdj_core.SongRecord) -> str {
+    if s.author != "" && s.title != "" {
+        "${s.author} - ${s.title}"
+    } else if s.title != "" {
+        s.title.clone()
+    } else {
+        let leaf = vdj_core.file_name_of(s.resolved_path)
+        if leaf != "" { leaf } else { s.raw_path.clone() }
+    }
+}
+
+priv fn display_list_title(e: vdj_core.ListEntryRef) -> str {
+    if e.artist != "" && e.title != "" {
+        "${e.artist} - ${e.title}"
+    } else if e.title != "" {
+        e.title.clone()
+    } else {
+        let leaf = vdj_core.file_name_of(e.resolved_path)
+        if leaf != "" { leaf } else { e.raw_path.clone() }
+    }
+}
+
+priv fn song_is_checked(s: AppState, song_idx: u64) -> bool {
+    if s.deselected_songs.contains(s.report.songs[song_idx].id) {
+        return false
+    }
+    let .Some(issue) = s.report.songs[song_idx].issue else { return false }
+    if vdj_core.is_db_excluded(s.options, s.report.songs[song_idx].db_path) {
+        return false
+    }
+    match issue {
+        .MissingLocal => s.options.clean_missing,
+        .HiddenRemoved => s.options.clean_hidden_flag,
+        .NetSearchGhost => match s.options.netsearch_mode {
+            .Keep => false,
+            .HiddenOnly => vdj_core.flag_is_hidden(s.report.songs[song_idx].flag),
+            .All => true,
+        },
+        .OfflineDrive => vdj_core.is_drive_retired(s.options, s.report.songs[song_idx].drive_letter),
+        .DeadListRef | .DeadHistoryRef => false,
+    }
+}
+
+priv fn list_is_checked(s: AppState, entry_idx: u64) -> bool {
+    if s.deselected_lists.contains(s.report.list_entries[entry_idx].id) {
+        return false
+    }
+    let is_retired = s.report.list_entries[entry_idx].is_offline_drive
+        && vdj_core.is_drive_retired(s.options, s.report.list_entries[entry_idx].drive_letter)
+    if !s.report.list_entries[entry_idx].is_dead && !is_retired {
+        return false
+    }
+    match s.report.list_entries[entry_idx].kind {
+        .HistoryM3u => s.options.history_mode is .PruneAll,
+        .VdjFolder | .PlaylistM3u => s.options.clean_dead_lists || is_retired,
+        .MainDb | .DriveDb => false,
+    }
+}
+
+priv fn draw_kpi_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    value: str,
+    subtitle: str,
+    accent: ui.Color,
+    target_tab: u64,
+    active: bool,
+    t: ui.Theme,
+) {
+    let border_col = if active { accent } else { t.border }
+    let bg_col = if active { ui.Color.mix_srgb(t.surface, accent, 0.12) } else { t.surface }
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        hover_bg: .Some(ui.Color.mix_srgb(t.surface, t.border, 0.5))
+        border_w: 1.0
+        border: .Some(border_col)
+        radius: 10.0
+        corners: .Rounded
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(accent) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st }) { mut v =>
+        v.text("label", title, title_st)
+        v.text("value", value, val_st)
+        v.text("sub", subtitle, sub_st)
+    }
+    v.on_click(.SelectTab(target_tab))
+}
+
+priv fn draw_header(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.xy(16.0, 12.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let btn_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+    let btn_ghost = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }
+    let backup_label = "Backups (${s.backups.len()})"
+
+    v.row("header", ui.Box { align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+        v.col("brand", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            v.row("title_row", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("app_title", "VDJ DB Cleaner", title_st)
+                ui.kit.badge(mut v, "ver", "v$APP_VERSION", .Accent, .Dark)
+            }
+            v.text("app_sub", "Permanent cleanup for VirtualDJ databases, playlists & history", sub_st)
+        }
+        v.space()
+        if s.report.vdj_running {
+            ui.kit.badge(mut v, "vdj_state", "VirtualDJ Running", .Danger, .Dark)
+            ui.kit.button(mut v, "check_vdj", "Check Again", btn_ghost, .Dark, .CheckVdjStatus)
+        } else {
+            ui.kit.badge(mut v, "vdj_state", "VirtualDJ Closed", .Ok, .Dark)
+        }
+        ui.kit.button(mut v, "add_folder", "Add Folder...", btn_sec, .Dark, .AddFolder)
+        ui.kit.button(mut v, "rescan", "Rescan", btn_sec, .Dark, .Rescan)
+        ui.kit.button(mut v, "backups", backup_label, btn_sec, .Dark, .OpenBackups)
+        ui.kit.button(mut v, "export", "Export Report...", btn_sec, .Dark, .ExportReport)
+    }
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let warn_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(0xf59e0bu32, 1.0)) })
+
+    v.scroll("sidebar", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 12.0 }) { mut v =>
+        ui.kit.card_toned(mut v, "targets_card", .Default, .Dark) { mut v =>
+            v.text("targets_hdr", "Cleanup Targets", sec_st)
+            ui.kit.switch_compact(mut v, "sw_missing", "Missing local files", s.options.clean_missing, .ToggleCleanMissing, .Dark)
+            ui.kit.switch_compact(mut v, "sw_hidden", "Hidden Flag=1 ghosts", s.options.clean_hidden_flag, .ToggleCleanHidden, .Dark)
+            ui.kit.switch_compact(mut v, "sw_lists", "Dead folders & playlists", s.options.clean_dead_lists, .ToggleCleanLists, .Dark)
+            ui.kit.divider_h(mut v, "div_ns", .Dark)
+            v.text("ns_hdr", "NetSearch / Streaming", muted_st)
+            ui.kit.segments(mut v, "ns_seg", NETSEARCH_LABELS, netsearch_mode_index(s.options.netsearch_mode), 268.0, .Dark) { idx =>
+                .SetNetSearchMode(idx)
+            }
+        }
+
+        ui.kit.card_toned(mut v, "history_card", .Default, .Dark) { mut v =>
+            v.text("hist_hdr", "History Resurrection Policy", sec_st)
+            ui.kit.segments(mut v, "hist_seg", HISTORY_LABELS, history_mode_index(s.options.history_mode), 268.0, .Dark) { idx =>
+                .SetHistoryMode(idx)
+            }
+            let desc = match s.options.history_mode {
+                .PruneAll => "Removes dead entries from History/*.m3u so VirtualDJ cannot recreate them.",
+                .TombstoneKeepHistory => "Keeps History intact and sets Flag|=1 tombstones in DB so tracks stay hidden.",
+                .SkipHistory => "Deletes from DB only — old History files may re-add removed tracks!",
+            }
+            let dst = if s.options.history_mode is .SkipHistory { warn_st } else { muted_st }
+            v.text("hist_desc", desc, dst)
+        }
+
+        ui.kit.card_toned(mut v, "dbs_card", .Default, .Dark) { mut v =>
+            v.text("dbs_hdr", "Detected Databases (${s.report.db_files.len()})", sec_st)
+            if s.report.db_files.len() == 0u64 {
+                v.text("no_dbs", "None found. Click Add Folder... to pick a VirtualDJ directory.", muted_st)
+            }
+            for i in 0..s.report.db_files.len() {
+                let included = !vdj_core.is_db_excluded(s.options, s.report.db_files[i].path)
+                let label = "${s.report.db_files[i].kind.label()} (${s.report.db_files[i].entry_count})"
+                v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                    ui.kit.checkbox(
+                        mut v,
+                        "chk",
+                        label,
+                        if included { .Checked } else { .Unchecked },
+                        .ToggleExcludeDb(i),
+                        .Dark,
+                    )
+                    v.text("path", s.report.db_files[i].path, muted_st)
+                }
+            }
+        }
+
+        ui.kit.card_toned(mut v, "drives_card", .Default, .Dark) { mut v =>
+            v.text("drv_hdr", "Offline / Retired Drives", sec_st)
+            let offline_found = false
+            for i in 0..s.report.drives.len() {
+                if s.report.drives[i].mounted { continue }
+                offline_found = true
+                let letter = s.report.drives[i].letter
+                let retired = vdj_core.is_drive_retired(s.options, letter)
+                let lbl = "${vdj_core.format_drive_label(letter)} (${s.report.drives[i].song_count} tracks, ${s.report.drives[i].poi_song_count} cues)"
+                v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                    ui.kit.checkbox(
+                        mut v,
+                        "drv_chk",
+                        lbl,
+                        if retired { .Checked } else { .Unchecked },
+                        .ToggleRetiredDrive(letter),
+                        .Dark,
+                    )
+                    let hint = if retired {
+                        "OPTED IN: Will purge entries for this retired drive."
+                    } else {
+                        "Protected by default (reconnect drive or check to purge)."
+                    }
+                    v.text("drv_hint", hint, if retired { warn_st } else { muted_st })
+                }
+            }
+            if !offline_found {
+                v.text("no_offline", "No unmounted drives detected.", muted_st)
+            }
+        }
+    }
+}
+
+priv fn draw_song_row(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    row_slot: u64,
+    song_idx: u64,
+    row_st: ui.StyleId,
+    title_st: ui.StyleId,
+    path_st: ui.StyleId,
+) {
+    let song_id = s.report.songs[song_idx].id
+    let checked = song_is_checked(s, song_idx)
+    let title = display_song_title(s.report.songs[song_idx])
+    let path = s.report.songs[song_idx].resolved_path.clone()
+    let flag = s.report.songs[song_idx].flag
+    let cues = s.report.songs[song_idx].poi_count
+    let lrefs = s.report.songs[song_idx].list_refs
+    let hrefs = s.report.songs[song_idx].history_refs
+    let issue_opt = s.report.songs[song_idx].issue
+
+    v.row_ix(row_slot, ui.Box { align: .Center, gap: 10.0, style: row_st }) { mut v =>
+        v.col("cb_col", ui.Box { w: .Fixed { pt: 26.0 }, h: .Hug }) { mut v =>
+            ui.kit.checkbox(
+                mut v,
+                "sel",
+                "",
+                if checked { .Checked } else { .Unchecked },
+                .ToggleSongSelect(song_id),
+                .Dark,
+            )
+        }
+        v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("title", title, title_st)
+            v.text("path", path, path_st)
+        }
+        v.row("badges", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            if issue_opt is .Some(issue) {
+                let tone: ui.kit.BadgeTone = match issue {
+                    .MissingLocal => .Danger,
+                    .HiddenRemoved => .Warn,
+                    .NetSearchGhost => .Link,
+                    .OfflineDrive => .Neutral,
+                    .DeadListRef | .DeadHistoryRef => .Warn,
+                }
+                ui.kit.badge(mut v, "issue", issue.label(), tone, .Dark)
+            }
+            if vdj_core.flag_is_hidden(flag) && !(issue_opt is .Some(.HiddenRemoved)) {
+                ui.kit.badge(mut v, "f1", "Flag=1", .Warn, .Dark)
+            }
+            if vdj_core.flag_is_video(flag) {
+                ui.kit.badge(mut v, "vid", "Video", .Neutral, .Dark)
+            }
+            if cues > 0u64 {
+                ui.kit.badge(mut v, "cues", "$cues cues", .Neutral, .Dark)
+            }
+            if hrefs > 0u64 {
+                ui.kit.badge(mut v, "href", "$hrefs hist", .Accent, .Dark)
+            }
+            if lrefs > 0u64 {
+                ui.kit.badge(mut v, "lref", "$lrefs list", .Link, .Dark)
+            }
+        }
+    }
+}
+
+priv fn draw_list_row(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    row_slot: u64,
+    entry_idx: u64,
+    row_st: ui.StyleId,
+    title_st: ui.StyleId,
+    path_st: ui.StyleId,
+) {
+    let entry_id = s.report.list_entries[entry_idx].id
+    let checked = list_is_checked(s, entry_idx)
+    let title = display_list_title(s.report.list_entries[entry_idx])
+    let src_name = vdj_core.file_name_of(s.report.list_entries[entry_idx].file_path)
+    let path_line = "${s.report.list_entries[entry_idx].resolved_path}  (in $src_name)"
+    let kind = s.report.list_entries[entry_idx].kind
+    let is_offline = s.report.list_entries[entry_idx].is_offline_drive
+
+    v.row_ix(row_slot, ui.Box { align: .Center, gap: 10.0, style: row_st }) { mut v =>
+        v.col("cb_col", ui.Box { w: .Fixed { pt: 26.0 }, h: .Hug }) { mut v =>
+            ui.kit.checkbox(
+                mut v,
+                "sel",
+                "",
+                if checked { .Checked } else { .Unchecked },
+                .ToggleListSelect(entry_id),
+                .Dark,
+            )
+        }
+        v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("title", title, title_st)
+            v.text("path", path_line, path_st)
+        }
+        v.row("badges", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            if is_offline {
+                let d_lbl = vdj_core.format_drive_label(s.report.list_entries[entry_idx].drive_letter)
+                ui.kit.badge(mut v, "off", "Offline $d_lbl", .Neutral, .Dark)
+            }
+            let badge_tone: ui.kit.BadgeTone = if kind is .HistoryM3u { .Accent } else { .Warn }
+            ui.kit.badge(mut v, "kind", kind.label(), badge_tone, .Dark)
+        }
+    }
+}
+
+priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.all(14.0)
+        clip_children: true
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        color: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let path_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    let visible = collect_visible_rows(s)
+    let total = visible.len()
+    let max_page = if total == 0u64 { 0u64 } else { (total - 1u64) / PAGE_SIZE }
+    let cur_page = if s.page > max_page { max_page } else { s.page }
+    let start_idx = cur_page * PAGE_SIZE
+    let end_idx = if total - start_idx < PAGE_SIZE { total } else { start_idx + PAGE_SIZE }
+    let btn_sm = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+
+    v.col("inspector", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
+        ui.kit.tabs(mut v, "tabs", TAB_LABELS, tab_to_index(s.tab), .Underline, .Dark) { idx =>
+            .SelectTab(idx)
+        }
+
+        v.row("toolbar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.field(
+                "search",
+                "Filter by track, artist, or path...",
+                s.search_query,
+                ui.FieldSpec { style: field_st, w: .Fill, h: .Fixed { pt: 32.0 } },
+                { move next => .SearchChanged(move next) },
+            )
+            ui.kit.button(mut v, "sel_all", "Select All", btn_sm, .Dark, .SelectAllVisible)
+            ui.kit.button(mut v, "clr_all", "Clear", btn_sm, .Dark, .DeselectAllVisible)
+        }
+
+        v.row("pager", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let range_txt = if total == 0u64 {
+                "0 matching items"
+            } else {
+                "Showing ${start_idx + 1u64}-${end_idx} of $total items"
+            }
+            v.text("count", range_txt, muted_st)
+            v.space()
+            if max_page > 0u64 {
+                ui.kit.button(
+                    mut v,
+                    "prev",
+                    "Prev",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: cur_page == 0u64 },
+                    .Dark,
+                    .PrevPage,
+                )
+                v.text("pg", "Page ${cur_page + 1u64}/${max_page + 1u64}", muted_st)
+                ui.kit.button(
+                    mut v,
+                    "next",
+                    "Next",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: cur_page >= max_page },
+                    .Dark,
+                    .NextPage,
+                )
+            }
+        }
+
+        v.scroll("rows_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            if total == 0u64 {
+                v.text("empty", "No matching issues in this category.", muted_st)
+            } else {
+                for pos in start_idx..end_idx {
+                    let slot = pos - start_idx
+                    match visible[pos] {
+                        .SongRow { index } => draw_song_row(s, mut v, slot, index, row_st, title_st, path_st),
+                        .ListRow { index } => draw_list_row(s, mut v, slot, index, row_st, title_st, path_st),
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_footer(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.xy(16.0, 10.0)
+    })
+    let sum_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let status_col = if s.status_is_error {
+        ui.Color.from_rgb(0xf87171u32, 1.0)
+    } else {
+        t.muted
+    }
+    let status_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(status_col) })
+    let plan_txt = "Plan: -${s.plan.db_remove_count} DB  |  ~${s.plan.db_tombstone_count} Tombstoned  |  -${s.plan.list_remove_count} Folder/Playlist  |  -${s.plan.history_remove_count} History  (${s.plan.files.len()} file(s))"
+    let disabled = s.report.vdj_running || s.plan.total_changes() == 0u64
+
+    v.row("footer", ui.Box { align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+        v.col("status_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("plan_summary", plan_txt, sum_st)
+            v.text("status_msg", s.status_msg, status_st)
+        }
+        ui.kit.button(
+            mut v,
+            "clean_btn",
+            "Backup & Clean Selected",
+            ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled },
+            .Dark,
+            .OpenConfirmClean,
+        )
+    }
+}
+
+priv fn draw_modals(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let warn_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(0xf59e0bu32, 1.0)) })
+    let item_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+
+    ui.kit.dialog(mut v, "confirm_clean", s.modal is .ConfirmClean, "Confirm Backup & Clean", .Dark, .CloseModal) { mut v =>
+        v.text("msg1", "A full timestamped backup will be saved before any file is modified:", body_st)
+        v.text("bdir", s.plan.backup_dir_hint, muted_st)
+        ui.kit.divider_h(mut v, "d1", .Dark)
+        v.text("s1", "DB entries to remove: ${s.plan.db_remove_count}", body_st)
+        v.text("s2", "DB tombstones (Flag|=1): ${s.plan.db_tombstone_count}", body_st)
+        v.text("s3", "Folder & Playlist entries pruned: ${s.plan.list_remove_count}", body_st)
+        v.text("s4", "History entries pruned: ${s.plan.history_remove_count}", body_st)
+        v.text("s5", "Files to modify: ${s.plan.files.len()}", body_st)
+        if s.plan.resurrection_warnings > 0u64 {
+            v.text("warn", "Warning: ${s.plan.resurrection_warnings} removed track(s) remain in History and may reappear.", warn_st)
+        }
+        v.row("actions", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .CloseModal)
+            ui.kit.button(mut v, "confirm", "Confirm & Clean", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .ExecuteClean)
+        }
+    }
+
+    ui.kit.dialog(mut v, "backups_dlg", s.modal is .Backups, "Timestamped Backups", .Dark, .CloseModal) { mut v =>
+        if s.backups.len() == 0u64 {
+            v.text("none", "No backups have been created yet.", muted_st)
+        } else {
+            v.scroll("bscroll", ui.Box { w: .Fill, max_h: 280.0, gap: 6.0 }) { mut v =>
+                for i in 0..s.backups.len() {
+                    let ts = s.backups[i].manifest.timestamp.clone()
+                    let fc = s.backups[i].manifest.files.len()
+                    let summary = "-${s.backups[i].manifest.db_removed} DB, ~${s.backups[i].manifest.db_tombstoned} tomb, -${s.backups[i].manifest.list_removed} list, -${s.backups[i].manifest.history_removed} hist ($fc files)"
+                    v.col_ix(i, ui.Box { gap: 4.0, style: item_st }) { mut v =>
+                        v.text("ts", ts, body_st)
+                        v.text("sum", summary, muted_st)
+                        v.row("row_acts", ui.Box { justify: .End, gap: 6.0 }) { mut v =>
+                            ui.kit.button(mut v, "rev", "Open Folder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .RevealBackup(i))
+                            ui.kit.button(mut v, "rst", "Restore...", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .AskRestoreBackup(i))
+                        }
+                    }
+                }
+            }
+        }
+        v.row("footer_acts", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "open_root", "Open Backup Root", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OpenBackupRoot)
+            ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .CloseModal)
+        }
+    }
+
+    let restore_idx: u64 = match s.modal {
+        .ConfirmRestore { idx } => idx,
+        _ => 0u64,
+    }
+    ui.kit.dialog(mut v, "confirm_restore", s.modal is .ConfirmRestore { .. }, "Restore Backup?", .Dark, .OpenBackups) { mut v =>
+        if restore_idx < s.backups.len() {
+            v.text("r1", "Restore files from backup ${s.backups[restore_idx].manifest.timestamp}?", body_st)
+            v.text("r2", "All ${s.backups[restore_idx].manifest.files.len()} recorded files will be replaced atomically.", muted_st)
+        }
+        v.row("r_acts", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "rcancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .OpenBackups)
+            ui.kit.button(mut v, "rconfirm", "Restore Now", ui.kit.ButtonStyle { kind: .Danger, size: .Md }, .Dark, .ConfirmRestoreBackup(restore_idx))
+        }
+    }
+}
+
+/// Top-level `draw` callback passed to `ui.app.run`.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(14.0) })
+    let list_hist_total = s.report.dead_list_count + s.report.dead_history_count
+    let net_off_total = s.report.netsearch_count + s.report.offline_song_count
+
+    v.stack("root_stack", ui.Box.fill()) { mut v =>
+        v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+            draw_header(s, mut v, t)
+            v.row("kpis", ui.Box { gap: 10.0 }) { mut v =>
+                draw_kpi_card(
+                    mut v, "kpi_miss", "Missing Files", "${s.report.missing_count}",
+                    "Not found on mounted drives",
+                    ui.Color.from_rgb(0xf87171u32, 1.0), 1u64, s.tab is .Missing, t,
+                )
+                draw_kpi_card(
+                    mut v, "kpi_hid", "Hidden Flag=1", "${s.report.hidden_count}",
+                    "Removed from Search DB ghosts",
+                    ui.Color.from_rgb(0xf59e0bu32, 1.0), 2u64, s.tab is .HiddenGhosts, t,
+                )
+                draw_kpi_card(
+                    mut v, "kpi_lists", "Lists & History", "$list_hist_total",
+                    "${s.report.dead_list_count} list / ${s.report.dead_history_count} history",
+                    ui.Color.from_rgb(0x60a5fau32, 1.0), 3u64, s.tab is .ListsAndHistory, t,
+                )
+                draw_kpi_card(
+                    mut v, "kpi_net_off", "NetSearch & Offline", "$net_off_total",
+                    "${s.report.netsearch_count} stream / ${s.report.offline_song_count} offline",
+                    ui.Color.from_rgb(0xa78bfau32, 1.0), 5u64, s.tab is .OfflineDrives, t,
+                )
+            }
+            v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                draw_sidebar(s, mut v, t)
+                draw_inspector(s, mut v, t)
+            }
+            draw_footer(s, mut v, t)
+        }
+        draw_modals(s, mut v, t)
+    }
+}

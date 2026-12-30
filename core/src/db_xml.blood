@@ -1,0 +1,317 @@
+/// Streaming chunked XML parser and byte-exact surgical rewriter for VirtualDJ `database.xml`.
+namespace vdj_core
+
+/// Chunk size fed to `xml.Scanner` so very large databases stay bounded in scanner memory.
+priv const XML_CHUNK_BYTES: u64 = 65_536u64
+
+/// Validates that `raw` is well-formed XML 1.0 using chunked `xml.Scanner` reads.
+pub fn validate_xml_bytes(raw: [u8], path: str) fails { CoreError } {
+    let sc = xml.Scanner.new()
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos < n {
+        let end = if n - pos < XML_CHUNK_BYTES { n } else { pos + XML_CHUNK_BYTES }
+        sc.push(raw[pos..end])
+        pos = end
+        loop {
+            let step = try {
+                sc.next()?
+            } catch {
+                err => fail CoreError.MalformedXml { path: path.clone(), detail: "$err" },
+            }
+            match step {
+                .Token { .. } => (),
+                .NeedMore | .Eof => break,
+            }
+        }
+    }
+    sc.finish()
+    loop {
+        let step = try {
+            sc.next()?
+        } catch {
+            err => fail CoreError.MalformedXml { path: path.clone(), detail: "$err" },
+        }
+        match step {
+            .Token { .. } => (),
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+/// Expands `start` backward over horizontal indentation and one preceding line ending (if any)
+/// so removing an XML element leaves no orphan blank line.
+pub fn expand_leading_line_ws(raw: [u8], start: u64) -> u64 {
+    let i = start
+    while i > 0u64 {
+        let b = raw[i - 1u64]
+        if b == ' ' || b == '\t' {
+            i -= 1u64
+        } else {
+            break
+        }
+    }
+    if i > 0u64 && raw[i - 1u64] == '\n' {
+        i -= 1u64
+        if i > 0u64 && raw[i - 1u64] == '\r' {
+            i -= 1u64
+        }
+        return i
+    }
+    if i > 0u64 && raw[i - 1u64] == '\r' {
+        return i - 1u64
+    }
+    start
+}
+
+priv fn parse_u64_lenient(s: str) -> u64 {
+    let t = s.trim()
+    if t == "" { return 0u64 }
+    try {
+        std.num.parse_u64(t)?
+    } catch {
+        _ => 0u64,
+    }
+}
+
+/// Finds the first attribute matching `target` ignoring ASCII case (for tolerant VDJ XML variants).
+priv fn find_attr_icase(tok: xml.Token, buf: [u8], target: str) -> Option<xml.Attribute> {
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(attr) {
+        let loc = attr.local(buf)
+        if std.bytes.eq_ignore_ascii_case(loc, 0u64, loc.len(), target) {
+            return .Some(attr)
+        }
+    }
+    .None
+}
+
+priv fn process_db_token(
+    tok: xml.Token,
+    buf: [u8],
+    tok_abs_start: u64,
+    tok_abs_end: u64,
+    raw: [u8],
+    db_index: u64,
+    db_path: str,
+    mut next_id: u64,
+    mut depth: u64,
+    mut in_song: bool,
+    mut song_depth: u64,
+    mut cur: SongRecord,
+    mut out: Vec<SongRecord>,
+) {
+    match tok.kind {
+        .StartTag | .EmptyTag => {
+            let loc = tok.local(buf)
+            let is_song = std.bytes.eq_ignore_ascii_case(loc, 0u64, loc.len(), "Song")
+            if !in_song && is_song {
+                let id = next_id
+                next_id += 1u64
+                let rec = empty_song_record(id, db_index, db_path.clone())
+                rec.block_start = expand_leading_line_ws(raw, tok_abs_start)
+                rec.block_end = tok_abs_end
+                rec.open_start = tok_abs_start
+                rec.open_end = tok_abs_end
+                if find_attr_icase(tok, buf, "FilePath") is .Some(a) {
+                    rec.raw_path = a.value(buf)
+                    rec.resolved_path = resolve_entry_path(rec.raw_path, db_path)
+                    rec.canonical_key = canonical_key(rec.resolved_path)
+                    rec.drive_letter = drive_letter_of(rec.resolved_path) ?? 0u8
+                    rec.is_netsearch = is_netsearch_path(rec.resolved_path)
+                    rec.is_uri = is_uri_scheme(rec.resolved_path)
+                }
+                if find_attr_icase(tok, buf, "FileSize") is .Some(a) {
+                    rec.file_size = parse_u64_lenient(a.value(buf))
+                }
+                if find_attr_icase(tok, buf, "Flag") is .Some(a) {
+                    rec.has_flag_attr = true
+                    rec.flag_val_start = tok_abs_start + (a.value_start - tok.start)
+                    rec.flag_val_end = tok_abs_start + (a.value_end - tok.start)
+                    rec.flag = parse_u64_lenient(a.value(buf))
+                    if flag_is_netsearch(rec.flag) {
+                        rec.is_netsearch = true
+                        rec.is_uri = true
+                    }
+                }
+                if tok.kind is .EmptyTag {
+                    out.push(move rec)
+                } else {
+                    cur = move rec
+                    in_song = true
+                    song_depth = depth
+                }
+            } else if in_song {
+                if std.bytes.eq_ignore_ascii_case(loc, 0u64, loc.len(), "Tags") {
+                    if find_attr_icase(tok, buf, "Author") is .Some(a) {
+                        cur.author = a.value(buf)
+                    }
+                    if find_attr_icase(tok, buf, "Title") is .Some(a) {
+                        cur.title = a.value(buf)
+                    }
+                } else if std.bytes.eq_ignore_ascii_case(loc, 0u64, loc.len(), "Infos") {
+                    if find_attr_icase(tok, buf, "PlayCount") is .Some(a) {
+                        cur.play_count = parse_u64_lenient(a.value(buf))
+                    }
+                } else if std.bytes.eq_ignore_ascii_case(loc, 0u64, loc.len(), "Poi") {
+                    cur.poi_count += 1u64
+                }
+            }
+            if tok.kind is .StartTag {
+                depth += 1u64
+            }
+        },
+        .EndTag => {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            if in_song && depth == song_depth {
+                cur.block_end = tok_abs_end
+                out.push(move cur)
+                cur = empty_song_record(0u64, db_index, "")
+                in_song = false
+            }
+        },
+        .Text | .Comment | .Cdata | .Pi | .Declaration => (),
+    }
+}
+
+/// Parses all `<Song>` elements from a raw VirtualDJ `database.xml` buffer using chunked `xml.Scanner`.
+pub fn parse_database_xml(
+    raw: [u8],
+    db_index: u64,
+    db_path: str,
+    start_id: u64,
+) -> (Vec<SongRecord>, u64) fails { CoreError } {
+    let sc = xml.Scanner.new()
+    let out: Vec<SongRecord> = []
+    let next_id = start_id
+    let depth: u64 = 0u64
+    let in_song = false
+    let song_depth: u64 = 0u64
+    let cur = empty_song_record(0u64, db_index, "")
+    let pos: u64 = 0u64
+    let n = raw.len()
+
+    while pos < n {
+        let end = if n - pos < XML_CHUNK_BYTES { n } else { pos + XML_CHUNK_BYTES }
+        sc.push(raw[pos..end])
+        pos = end
+        loop {
+            let step = try {
+                sc.next()?
+            } catch {
+                err => fail CoreError.MalformedXml { path: db_path.clone(), detail: "$err" },
+            }
+            match step {
+                .Token { token } => {
+                    let abs_end = sc.offset()
+                    let tok_len = token.end - token.start
+                    let abs_start = abs_end - tok_len
+                    let buf = sc.buffer()
+                    process_db_token(
+                        token, buf, abs_start, abs_end, raw, db_index, db_path,
+                        mut next_id, mut depth, mut in_song, mut song_depth, mut cur, mut out,
+                    )
+                },
+                .NeedMore | .Eof => break,
+            }
+        }
+    }
+
+    sc.finish()
+    loop {
+        let step = try {
+            sc.next()?
+        } catch {
+            err => fail CoreError.MalformedXml { path: db_path.clone(), detail: "$err" },
+        }
+        match step {
+            .Token { token } => {
+                let abs_end = sc.offset()
+                let tok_len = token.end - token.start
+                let abs_start = abs_end - tok_len
+                let buf = sc.buffer()
+                process_db_token(
+                    token, buf, abs_start, abs_end, raw, db_index, db_path,
+                    mut next_id, mut depth, mut in_song, mut song_depth, mut cur, mut out,
+                )
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+
+    if in_song {
+        fail CoreError.MalformedXml { path: db_path.clone(), detail: "unclosed <Song> element" }
+    }
+    (move out, next_id)
+}
+
+/// Writes an opening `<Song ...>` tag with `Flag` updated to `new_flag`, leaving all other bytes untouched.
+priv fn append_tombstoned_open_tag(mut out: Vec<u8>, raw: [u8], song: SongRecord) {
+    let new_flag = song.flag | FLAG_HIDDEN
+    if song.has_flag_attr && song.flag_val_start >= song.open_start && song.flag_val_end <= song.open_end {
+        out.push_bytes(raw[song.open_start..song.flag_val_start])
+        out.push_u64(new_flag)
+        out.push_bytes(raw[song.flag_val_end..song.open_end])
+        return
+    }
+    // No existing Flag attribute: insert Flag="1" immediately before `/>` or `>`.
+    let close_at = song.open_end
+    if close_at >= song.open_start + 2u64 && raw[close_at - 2u64] == '/' && raw[close_at - 1u64] == '>' {
+        out.push_bytes(raw[song.open_start..close_at - 2u64])
+        out.push_str(" Flag=\"")
+        out.push_u64(new_flag)
+        out.push_str("\"/>")
+    } else if close_at >= song.open_start + 1u64 && raw[close_at - 1u64] == '>' {
+        out.push_bytes(raw[song.open_start..close_at - 1u64])
+        out.push_str(" Flag=\"")
+        out.push_u64(new_flag)
+        out.push_str("\">")
+    } else {
+        out.push_bytes(raw[song.open_start..song.open_end])
+    }
+}
+
+/// Surgically rewrites a `database.xml` buffer according to per-song `actions` (same order/length as `songs`).
+/// Kept `<Song>` blocks (including `<Poi>` cues, loops, beatgrids, and UTF-8 tags) are preserved byte-for-byte.
+pub fn rewrite_database_xml(
+    raw: [u8],
+    songs: [SongRecord],
+    actions: [SongAction],
+    db_path: str,
+) -> Vec<u8> fails { CoreError } {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let cursor: u64 = 0u64
+    let count = songs.len()
+    for i in 0..count {
+        let act = actions[i]
+        if act is .Keep {
+            continue
+        }
+        let b_start = songs[i].block_start
+        let b_end = songs[i].block_end
+        let o_start = songs[i].open_start
+        let o_end = songs[i].open_end
+        if b_start < cursor || b_end > raw.len() {
+            continue
+        }
+        out.push_bytes(raw[cursor..b_start])
+        match act {
+            .Keep => out.push_bytes(raw[b_start..b_end]),
+            .Remove => (),
+            .Tombstone => {
+                out.push_bytes(raw[b_start..o_start])
+                append_tombstoned_open_tag(mut out, raw, songs[i])
+                out.push_bytes(raw[o_end..b_end])
+            },
+        }
+        cursor = b_end
+    }
+    if cursor < raw.len() {
+        out.push_bytes(raw[cursor..raw.len()])
+    }
+    // Fail closed if anything produced invalid XML.
+    validate_xml_bytes(out.view_of(), db_path)?
+    move out
+}

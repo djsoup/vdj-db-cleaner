@@ -1,0 +1,97 @@
+/// Headless UI and CLI tests using `ui.Window.headless`, `MemFs`, `Clock.Fixed`, `PlatformProbe.Mock`, and `ui.desktop.Host.Memory`.
+namespace vdj_cleaner.tests
+
+priv fn put_text(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pdir = vdj_core.parent_dir(path)
+    if pdir != "" {
+        std.sys.Fs.make_dir_all(pdir)?
+    }
+    std.sys.Fs.write_atomic(path, body)?
+}
+
+priv fn step_on(mut s: vdj_cleaner.AppState, move msg: vdj_cleaner.Msg, move cmds: ui.Cmds<vdj_cleaner.Msg>) -> ui.Cmds<vdj_cleaner.Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, vdj_core.PlatformProbe, ui.desktop.Host } {
+    vdj_cleaner.handle_msg(mut s, move msg, mut cmds)
+    move cmds
+}
+
+test "cli parser handles flags, defaults, and invalid input" {
+    let none: Vec<str> = []
+    assert vdj_cleaner.parse_cli_args(none.view_of()) is .LaunchGui
+
+    let help: Vec<str> = ["--help"]
+    assert vdj_cleaner.parse_cli_args(help.view_of()) is .ShowHelp
+
+    let ver: Vec<str> = ["--version"]
+    assert vdj_cleaner.parse_cli_args(ver.view_of()) is .ShowVersion
+
+    let clean_args: Vec<str> = ["--clean", "--vdj-dir", r"C:\VDJ", "--history-mode", "tombstone", "--purge-drive", "z", "--include-hidden-netsearch"]
+    match vdj_cleaner.parse_cli_args(clean_args.view_of()) {
+        .Clean { vdj_dirs, options, dry_run, force_while_running } => {
+            assert vdj_dirs.len() == 1u64
+            assert options.history_mode is .TombstoneKeepHistory
+            assert options.netsearch_mode is .HiddenOnly
+            assert options.retired_drives.len() == 1u64
+            assert options.retired_drives[0u64] == 'Z'
+            assert !dry_run
+            assert !force_while_running
+        },
+        _ => assert false,
+    }
+
+    let bad: Vec<str> = ["--history-mode", "nope"]
+    assert vdj_cleaner.parse_cli_args(bad.view_of()) is .Invalid { .. }
+}
+
+test "headless UI renders, switches tabs and history mode, confirms clean, and restores" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false),
+        ui.desktop.Host.Memory,
+    } {
+        put_text("/music/live.mp3", "ok")?
+        let db = "<VirtualDJ_Database><Song FilePath=\"/music/live.mp3\" Flag=\"0\" /><Song FilePath=\"/music/gone.mp3\" Flag=\"16\" /></VirtualDJ_Database>"
+        let hist = "#EXTM3U\n/music/gone.mp3\n/music/live.mp3\n"
+        put_text("/vdj/database.xml", db)?
+        put_text("/vdj/History/2026-01-01.m3u", hist)?
+
+        let dirs: Vec<str> = ["/vdj"]
+        let state = vdj_cleaner.init_app_state(move dirs)
+        assert state.report.missing_count == 1u64
+        assert state.plan.db_remove_count == 1u64
+        assert state.plan.history_remove_count == 1u64
+
+        let scene = ui.Scene.open<vdj_cleaner.Msg>(256u64, 1180.0, 780.0)
+        scene.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        ui.dispatch_with(mut scene, mut state, .SelectTab(1u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.tab is .Missing
+
+        ui.dispatch_with(mut scene, mut state, .SetHistoryMode(1u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.options.history_mode is .TombstoneKeepHistory
+        assert state.plan.db_tombstone_count == 1u64
+        assert state.plan.history_remove_count == 0u64
+
+        // Switch back to PruneAll, open confirm dialog, execute clean, then open backups.
+        ui.dispatch_with(mut scene, mut state, .SetHistoryMode(0u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        ui.dispatch_with(mut scene, mut state, .OpenConfirmClean, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.modal is .ConfirmClean
+
+        ui.dispatch_with(mut scene, mut state, .ExecuteClean, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.modal is .None
+        assert state.report.missing_count == 0u64
+        assert state.backups.len() == 1u64
+        assert !(std.sys.Fs.read_text("/vdj/database.xml")?.contains("gone.mp3"))
+
+        ui.dispatch_with(mut scene, mut state, .OpenBackups, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.modal is .Backups
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        ui.dispatch_with(mut scene, mut state, .ConfirmRestoreBackup(0u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.report.missing_count == 1u64
+        assert std.sys.Fs.read_text("/vdj/database.xml")? == db
+    }
+}

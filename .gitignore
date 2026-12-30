@@ -1,0 +1,28 @@
+# Build outputs
+/dist/
+/target/
+/.blood/
+*.exe
+*.zip
+*.pdb
+*.obj
+*.o
+*.lib
+*.exp
+*.ilk
+
+# Local temporary and backup artifacts
+/tmp/
+*.bak
+VDJ-DB-Cleaner-Backups/
+
+# Python
+__pycache__/
+*.pyc
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,205 @@
+/// Unit and integration tests for `vdj_core` (runs under `MemFs`, `Clock.Fixed`, and `PlatformProbe.Mock`).
+namespace vdj_core.tests
+
+priv fn put_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pdir = vdj_core.parent_dir(path)
+    if pdir != "" {
+        std.sys.Fs.make_dir_all(pdir)?
+    }
+    std.sys.Fs.write_atomic(path, content)?
+}
+
+test "path resolution handles external drive root-relative paths, URIs, and case folding" {
+    assert vdj_core.is_netsearch_path("netsearch://td375743221")
+    assert vdj_core.is_netsearch_path("NETSEARCH://abc")
+    assert vdj_core.is_uri_scheme("search://Madonna/Vogue/")
+    assert vdj_core.is_uri_scheme("https://example.com/stream")
+    assert !vdj_core.is_uri_scheme(r"C:\Music\Track.mp3")
+
+    assert vdj_core.drive_letter_of(r"e:\Music\Track.mp3") == .Some('E')
+    assert vdj_core.drive_letter_of("D:/Videos/Clip.mp4") == .Some('D')
+    assert vdj_core.drive_letter_of("search://foo") is .None
+
+    let rel = vdj_core.resolve_entry_path(r"\Music\Set\Track.mp3", r"E:\VirtualDJ\database.xml")
+    assert rel == r"E:\Music\Set\Track.mp3"
+
+    let k1 = vdj_core.canonical_key("C:/Music/Artist - Track.MP3")
+    let k2 = vdj_core.canonical_key(r"c:\music\artist - track.mp3")
+    assert k1 == k2
+
+    let mask = vdj_core.drive_bit('C') | vdj_core.drive_bit('E')
+    assert vdj_core.is_drive_mounted(mask, 'C')
+    assert vdj_core.is_drive_mounted(mask, 'E')
+    assert !vdj_core.is_drive_mounted(mask, 'Z')
+}
+
+test "database.xml surgical rewrite removes dead songs and preserves Poi cues byte-for-byte" {
+    let xml_doc =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    xml_doc.push("<VirtualDJ_Database Version=\"2026\">\n")
+    xml_doc.push("  <Song FilePath=\"C:\\Music\\Keep &amp; Roll.mp3\" FileSize=\"1024\" Flag=\"0\">\n")
+    xml_doc.push("    <Tags Author=\"DJ Soup\" Title=\"Keep &amp; Roll\" />\n")
+    xml_doc.push("    <Poi Pos=\"12.345678\" Type=\"cue\" Name=\"Drop\" Num=\"1\" />\n")
+    xml_doc.push("    <Infos PlayCount=\"7\" />\n")
+    xml_doc.push("  </Song>\n")
+    xml_doc.push("  <Song FilePath=\"C:\\Music\\Dead.mp3\" Flag=\"16\" />\n")
+    xml_doc.push("  <Song FilePath=\"C:\\Music\\VideoGhost.mp4\" Flag=\"64\" />\n")
+    xml_doc.push("</VirtualDJ_Database>\n")
+
+    let (songs, _) = vdj_core.parse_database_xml(xml_doc, 0u64, r"C:\VDJ\database.xml", 1u64)?
+    assert songs.len() == 3u64
+    assert songs[0u64].raw_path == r"C:\Music\Keep & Roll.mp3"
+    assert songs[0u64].poi_count == 1u64
+    assert songs[0u64].play_count == 7u64
+    assert songs[1u64].flag == 16u64
+    assert songs[2u64].flag == 64u64
+
+    let actions: Vec<vdj_core.SongAction> = [.Keep, .Remove, .Tombstone]
+    let out_bytes = vdj_core.rewrite_database_xml(xml_doc, songs.view_of(), actions.view_of(), r"C:\VDJ\database.xml")?
+    let out = std.text.from_utf8_slice(out_bytes.view_of())?
+
+    assert out.contains("<Poi Pos=\"12.345678\" Type=\"cue\" Name=\"Drop\" Num=\"1\" />")
+    assert out.contains("Keep &amp; Roll.mp3")
+    assert !out.contains("Dead.mp3")
+    assert out.contains("VideoGhost.mp4\" Flag=\"65\"")
+}
+
+test "m3u parser and rewriter preserves BOM, CRLF, and prunes paired EXTVDJ lines" {
+    let raw: Vec<u8> = []
+    raw.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    raw.push_str("#EXTM3U\r\n")
+    raw.push_str("#EXTVDJ:<filesize>4000</filesize><artist>Keep</artist><title>One</title>\r\n")
+    raw.push_str("/vdj/live.mp3\r\n")
+    raw.push_str("#EXTVDJ:<filesize>9000</filesize><artist>Dead</artist><title>Two</title>\r\n")
+    raw.push_str("/vdj/gone.mp3\r\n")
+
+    let (entries, _) = vdj_core.parse_m3u(raw.view_of(), 0u64, "/vdj/History/2026-01-01.m3u", .HistoryM3u, 1u64)
+    assert entries.len() == 2u64
+    assert entries[0u64].artist == "Keep"
+    assert entries[1u64].artist == "Dead"
+
+    let rm: Vec<bool> = [false, true]
+    let out_bytes = vdj_core.rewrite_m3u(raw.view_of(), entries.view_of(), rm.view_of())
+    assert out_bytes[0u64] == 0xEFu8 && out_bytes[1u64] == 0xBBu8 && out_bytes[2u64] == 0xBFu8
+    let out = std.text.from_utf8_slice(out_bytes.view_of()[3u64..out_bytes.len()])?
+    assert out.starts_with("#EXTM3U\r\n")
+    assert out.contains("/vdj/live.mp3\r\n")
+    assert !out.contains("Dead")
+    assert !out.contains("/vdj/gone.mp3")
+}
+
+test "vdjfolder rewriter drops dead song and preserves search:// placeholders" {
+    let doc =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    doc.push("<VirtualFolder>\n")
+    doc.push("  <song path=\"search://Madonna/Vogue/\" artist=\"Madonna\" title=\"Vogue\" />\n")
+    doc.push("  <song path=\"/vdj/gone.mp3\" artist=\"Old\" title=\"Track\" />\n")
+    doc.push("</VirtualFolder>\n")
+
+    let (entries, _) = vdj_core.parse_vdjfolder(doc, 0u64, "/vdj/Folders/Crate.vdjfolder", 1u64)?
+    assert entries.len() == 2u64
+    let rm: Vec<bool> = [false, true]
+    let out_bytes = vdj_core.rewrite_vdjfolder(doc, entries.view_of(), rm.view_of(), "/vdj/Folders/Crate.vdjfolder")?
+    let out = std.text.from_utf8_slice(out_bytes.view_of())?
+    assert out.contains("search://Madonna/Vogue/")
+    assert !out.contains("/vdj/gone.mp3")
+}
+
+test "full scan, clean, history modes, offline drive protection, and restore round-trip" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Clock.Fixed, vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false) } {
+        let home = "/vdj"
+        put_file("/music/keep.mp3", "audio")?
+        put_file("/music/hidden_existing.mp3", "audio")?
+
+        let db_orig =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        db_orig.push("<VirtualDJ_Database Version=\"2026\">\n")
+        db_orig.push("  <Song FilePath=\"/music/keep.mp3\" Flag=\"0\">\n")
+        db_orig.push("    <Poi Pos=\"4.0\" Type=\"cue\" Name=\"Intro\" />\n")
+        db_orig.push("  </Song>\n")
+        db_orig.push("  <Song FilePath=\"/music/missing.mp3\" Flag=\"16\" />\n")
+        db_orig.push("  <Song FilePath=\"/music/hidden_existing.mp3\" Flag=\"1\" />\n")
+        db_orig.push("  <Song FilePath=\"netsearch://td123\" Flag=\"257\" />\n")
+        db_orig.push("  <Song FilePath=\"Z:\\External\\Song.mp3\" Flag=\"0\" />\n")
+        db_orig.push("</VirtualDJ_Database>\n")
+
+        let folder_orig =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        folder_orig.push("<VirtualFolder>\n")
+        folder_orig.push("  <song path=\"/music/keep.mp3\" />\n")
+        folder_orig.push("  <song path=\"/music/missing.mp3\" />\n")
+        folder_orig.push("  <song path=\"Z:\\External\\Song.mp3\" />\n")
+        folder_orig.push("</VirtualFolder>\n")
+
+        let hist_orig =
+            "#EXTM3U\n"
+        hist_orig.push("#EXTVDJ:<filesize>100</filesize><artist>A</artist><title>Missing</title>\n")
+        hist_orig.push("/music/missing.mp3\n")
+        hist_orig.push("/music/keep.mp3\n")
+
+        put_file("$home/database.xml", db_orig)?
+        put_file("$home/Folders/Crate.vdjfolder", folder_orig)?
+        put_file("$home/History/2026-01-01.m3u", hist_orig)?
+
+        let dirs: Vec<str> = [home]
+        let report = vdj_core.run_scan(dirs.view_of())
+        assert report.missing_count == 1u64
+        assert report.hidden_count == 1u64
+        assert report.netsearch_count == 1u64
+        assert report.netsearch_hidden_count == 1u64
+        assert report.dead_list_count == 1u64
+        assert report.dead_history_count == 1u64
+        assert report.offline_song_count == 1u64
+
+        // TombstoneKeepHistory should tombstone /music/missing.mp3 and leave History untouched.
+        let tomb_opts = vdj_core.CleanupOptions { history_mode: .TombstoneKeepHistory, ..vdj_core.CleanupOptions.defaults() }
+        let tomb_plan = vdj_core.build_plan(report, tomb_opts, Set.new<u64>(), Set.new<u64>())
+        assert tomb_plan.db_tombstone_count == 1u64
+        assert tomb_plan.history_remove_count == 0u64
+
+        // Default PruneAll removes missing, hidden ghost, dead folder ref, and dead history ref,
+        // while keeping NetSearch (default Keep) and offline Z:\ drive untouched.
+        let opts = vdj_core.CleanupOptions.defaults()
+        let plan = vdj_core.build_plan(report, opts, Set.new<u64>(), Set.new<u64>())
+        assert plan.db_remove_count == 2u64
+        assert plan.list_remove_count == 1u64
+        assert plan.history_remove_count == 1u64
+
+        let res = vdj_core.apply_plan(report, plan, "0.1.0", false)?
+        let cleaned_db = std.sys.Fs.read_text("$home/database.xml")?
+        assert cleaned_db.contains("/music/keep.mp3")
+        assert cleaned_db.contains("<Poi Pos=\"4.0\" Type=\"cue\" Name=\"Intro\" />")
+        assert !cleaned_db.contains("/music/missing.mp3")
+        assert !cleaned_db.contains("/music/hidden_existing.mp3")
+        assert cleaned_db.contains("netsearch://td123")
+        assert cleaned_db.contains("Z:\\External\\Song.mp3")
+
+        let cleaned_hist = std.sys.Fs.read_text("$home/History/2026-01-01.m3u")?
+        assert !cleaned_hist.contains("/music/missing.mp3")
+        assert cleaned_hist.contains("/music/keep.mp3")
+
+        // Restore must reproduce exact original bytes.
+        let restored = vdj_core.restore_backup(res.backup_dir, false)?
+        assert restored == 3u64
+        assert std.sys.Fs.read_text("$home/database.xml")? == db_orig
+        assert std.sys.Fs.read_text("$home/Folders/Crate.vdjfolder")? == folder_orig
+        assert std.sys.Fs.read_text("$home/History/2026-01-01.m3u")? == hist_orig
+    }
+}
+
+test "apply_plan refuses to run while VirtualDJ process is active" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Clock.Fixed, vdj_core.PlatformProbe.Mock(0u32, true) } {
+        put_file("/vdj/database.xml", "<VirtualDJ_Database><Song FilePath=\"/gone.mp3\" Flag=\"16\" /></VirtualDJ_Database>")?
+        let dirs: Vec<str> = ["/vdj"]
+        let report = vdj_core.run_scan(dirs.view_of())
+        let plan = vdj_core.build_plan(report, vdj_core.CleanupOptions.defaults(), Set.new<u64>(), Set.new<u64>())
+        let blocked = try {
+            let _ = vdj_core.apply_plan(report, plan, "0.1.0", false)?
+            false
+        } catch {
+            vdj_core.CoreError.VdjRunning => true,
+            _ => false,
+        }
+        assert blocked
+    }
+}

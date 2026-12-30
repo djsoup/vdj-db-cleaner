@@ -1,0 +1,182 @@
+/// Discovery of VirtualDJ home directories, main/per-drive database XML files, playlists, folders, and history.
+namespace vdj_core
+
+/// Directory name created inside the primary VirtualDJ home for automatic backups.
+pub const BACKUP_FOLDER_NAME: str = "VDJ-DB-Cleaner-Backups"
+
+/// Result of scanning the filesystem for VirtualDJ data files.
+pub struct Discovery {
+    pub vdj_homes: Vec<str>
+    pub primary_home: str
+    pub db_files: Vec<DiscoveredFile>
+    pub list_files: Vec<DiscoveredFile>
+    pub warnings: Vec<str>
+}
+
+priv fn safe_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn safe_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
+priv fn push_unique_home(mut homes: Vec<str>, mut seen: Set<str>, candidate: str) {
+    let t = candidate.trim()
+    if t == "" { return }
+    let key = canonical_key(t)
+    if seen.insert(move key) {
+        homes.push(move t)
+    }
+}
+
+priv fn push_unique_file(
+    mut files: Vec<DiscoveredFile>,
+    mut seen: Set<str>,
+    path: str,
+    kind: SourceKind,
+    drive_letter: u8,
+) needs { std.sys.Fs } {
+    let key = canonical_key(path)
+    if !seen.insert(move key) { return }
+    let size_bytes = safe_file_size(path)
+    files.push(DiscoveredFile { path: path.clone(), kind, drive_letter, size_bytes })
+}
+
+/// Recursively collects `.vdjfolder` and `.m3u`/`.m3u8` files under `dir`.
+priv fn walk_list_dir(
+    dir: str,
+    default_kind: SourceKind,
+    mut out: Vec<DiscoveredFile>,
+    mut seen: Set<str>,
+    mut warnings: Vec<str>,
+    depth: u32,
+) needs { std.sys.Fs } {
+    if depth > 12u32 { return }
+    if !safe_exists(dir) { return }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { path, kind: _ } => {
+            warnings.push("Could not list folder: $path")
+            return
+        },
+    }
+    for entry in entries {
+        if entry.name == BACKUP_FOLDER_NAME { continue }
+        let full = join_path(dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                walk_list_dir(full, default_kind, mut out, mut seen, mut warnings, depth + 1u32)
+            },
+            .File => {
+                let drv = drive_letter_of(full) ?? 0u8
+                if is_vdjfolder_name(entry.name) {
+                    push_unique_file(mut out, mut seen, full, .VdjFolder, drv)
+                } else if is_m3u_name(entry.name) {
+                    push_unique_file(mut out, mut seen, full, default_kind, drv)
+                }
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+/// Discovers VirtualDJ homes, main/per-drive `database.xml` files, `.vdjfolder`s, playlists, and history.
+pub fn discover_vdj_files(extra_dirs: [str], mounted_mask: u32) -> Discovery needs { std.sys.Env, std.sys.Fs } {
+    let homes: Vec<str> = []
+    let seen_homes = Set.new<str>()
+    let warnings: Vec<str> = []
+
+    // User-supplied folders take priority when present so primary_home stays intuitive.
+    for d in extra_dirs {
+        push_unique_home(mut homes, mut seen_homes, d)
+    }
+
+    // Standard Windows VirtualDJ locations (VDJ 2023+ fresh installs use AppData\Local).
+    if extra_dirs.len() == 0u64 {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) && local_app != "" {
+            let p = join_path(local_app, "VirtualDJ")
+            if safe_exists(p) {
+                push_unique_home(mut homes, mut seen_homes, p)
+            }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(profile) && profile != "" {
+            let p = join_path(join_path(profile, "Documents"), "VirtualDJ")
+            if safe_exists(p) {
+                push_unique_home(mut homes, mut seen_homes, p)
+            }
+        }
+        if homes.len() == 0u64 {
+            if std.sys.Env.var("HOME") is .Some(home) && home != "" {
+                let p = join_path(join_path(home, "Documents"), "VirtualDJ")
+                if safe_exists(p) {
+                    push_unique_home(mut homes, mut seen_homes, p)
+                }
+            }
+        }
+    }
+
+    let db_files: Vec<DiscoveredFile> = []
+    let list_files: Vec<DiscoveredFile> = []
+    let seen_dbs = Set.new<str>()
+    let seen_lists = Set.new<str>()
+
+    for home in homes {
+        let drv = drive_letter_of(home) ?? 0u8
+        let main_db = join_path(home, "database.xml")
+        if safe_exists(main_db) {
+            push_unique_file(mut db_files, mut seen_dbs, main_db, .MainDb, drv)
+        }
+        let legacy_db = join_path(home, "VirtualDJ Local Database v6.xml")
+        if safe_exists(legacy_db) {
+            push_unique_file(mut db_files, mut seen_dbs, legacy_db, .MainDb, drv)
+        }
+        walk_list_dir(join_path(home, "Folders"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
+        walk_list_dir(join_path(home, "MyLists"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
+        walk_list_dir(join_path(home, "Playlists"), .PlaylistM3u, mut list_files, mut seen_lists, mut warnings, 0u32)
+        walk_list_dir(join_path(home, "History"), .HistoryM3u, mut list_files, mut seen_lists, mut warnings, 0u32)
+    }
+
+    // Per-drive external/secondary VirtualDJ databases on currently mounted Windows drives.
+    // Only scan mounted drives automatically when using default discovery (no explicit --vdj-dir override).
+    if extra_dirs.len() == 0u64 && mounted_mask != 0u32 {
+        for i in 0..26u32 {
+            let bit = 1u32 << i
+            if (mounted_mask & bit) == 0u32 { continue }
+            let letter: u8 = 'A' + i.to_u8()
+            if letter >= 128u8 { continue }
+            let root: str = ""
+            root.push_byte(letter)
+            root.push(":\\")
+            let vdj_dir = join_path(root, "VirtualDJ")
+            let drv_db = join_path(vdj_dir, "database.xml")
+            if safe_exists(drv_db) {
+                push_unique_file(mut db_files, mut seen_dbs, drv_db, .DriveDb, letter)
+            }
+            let legacy_root_db = join_path(root, "VirtualDJ Local Database v6.xml")
+            if safe_exists(legacy_root_db) {
+                push_unique_file(mut db_files, mut seen_dbs, legacy_root_db, .DriveDb, letter)
+            }
+            let legacy_sub_db = join_path(vdj_dir, "VirtualDJ Local Database v6.xml")
+            if safe_exists(legacy_sub_db) {
+                push_unique_file(mut db_files, mut seen_dbs, legacy_sub_db, .DriveDb, letter)
+            }
+            if safe_exists(vdj_dir) {
+                walk_list_dir(join_path(vdj_dir, "MyLists"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
+                walk_list_dir(join_path(vdj_dir, "Folders"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
+            }
+        }
+    }
+
+    let primary_home: str = if homes.len() > 0u64 { homes[0u64].clone() } else { "" }
+    Discovery { vdj_homes: homes, primary_home, db_files, list_files, warnings }
+}

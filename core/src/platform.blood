@@ -1,0 +1,16 @@
+/// Capability service abstracting OS-specific drive enumeration and VirtualDJ process detection.
+namespace vdj_core
+
+/// Probes host drive mount state and whether VirtualDJ is currently running.
+pub service PlatformProbe {
+    /// Returns a 26-bit mask where bit `(letter - 'A')` is `1` when drive `letter:` is mounted.
+    fn mounted_drive_mask() -> u32
+    /// Returns `true` if `virtualdj.exe` (or a known variant) is currently running.
+    fn is_vdj_running() -> bool
+}
+
+/// Deterministic mock layer for unit and headless UI tests.
+pub layer PlatformProbe.Mock(mask: u32, running: bool): PlatformProbe {
+    fn mounted_drive_mask() -> u32 { mask }
+    fn is_vdj_running() -> bool { running }
+}

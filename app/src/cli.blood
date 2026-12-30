@@ -1,0 +1,290 @@
+/// Command-line interface parser and runner for headless VirtualDJ database cleaning.
+namespace vdj_cleaner
+
+pub const APP_VERSION: str = "0.1.0"
+
+/// Parsed CLI command mode.
+pub enum CliAction {
+    LaunchGui
+    ShowHelp
+    ShowVersion
+    Scan {
+        vdj_dirs: Vec<str>
+        options: vdj_core.CleanupOptions
+        report_path: str
+    }
+    Clean {
+        vdj_dirs: Vec<str>
+        options: vdj_core.CleanupOptions
+        dry_run: bool
+        force_while_running: bool
+    }
+    ListBackups {
+        vdj_dirs: Vec<str>
+    }
+    Restore {
+        backup_dir: str
+        force_while_running: bool
+    }
+    Invalid {
+        message: str
+    }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn parse_history_mode(val: str) -> Option<vdj_core.HistoryMode> {
+    if std.text.eq_ignore_ascii_case(val, "prune") {
+        .Some(.PruneAll)
+    } else if std.text.eq_ignore_ascii_case(val, "tombstone") {
+        .Some(.TombstoneKeepHistory)
+    } else if std.text.eq_ignore_ascii_case(val, "skip") {
+        .Some(.SkipHistory)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_drive_letter(val: str) -> Option<u8> {
+    let t = val.trim()
+    if t.len() == 0u64 { return .None }
+    let b = vdj_core.ascii_upper_byte(t.byte(0u64))
+    if b >= 'A' && b <= 'Z' {
+        .Some(b)
+    } else {
+        .None
+    }
+}
+
+/// Parses `std.os.args()` (`args[0]` is the first user argument, not the executable path).
+pub fn parse_cli_args(args: [str]) -> CliAction {
+    if args.len() == 0u64 {
+        return .LaunchGui
+    }
+    let do_scan = false
+    let do_clean = false
+    let do_list_backups = false
+    let restore_dir: str = ""
+    let dry_run = false
+    let force_while_running = false
+    let report_path: str = ""
+    let vdj_dirs: Vec<str> = []
+    let options = vdj_core.CleanupOptions.defaults()
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            return .ShowHelp
+        } else if arg == "-V" || arg == "--version" {
+            return .ShowVersion
+        } else if arg == "--scan" {
+            do_scan = true
+        } else if arg == "--clean" {
+            do_clean = true
+        } else if arg == "--dry-run" {
+            dry_run = true
+        } else if arg == "--list-backups" {
+            do_list_backups = true
+        } else if arg == "--force-while-running" {
+            force_while_running = true
+        } else if arg == "--no-missing" {
+            options.clean_missing = false
+        } else if arg == "--no-hidden" {
+            options.clean_hidden_flag = false
+        } else if arg == "--no-lists" {
+            options.clean_dead_lists = false
+        } else if arg == "--include-netsearch" {
+            options.netsearch_mode = .All
+        } else if arg == "--include-hidden-netsearch" {
+            options.netsearch_mode = .HiddenOnly
+        } else if arg == "--vdj-dir" {
+            i += 1u64
+            if i >= args.len() {
+                return .Invalid { message: "Missing directory argument after --vdj-dir" }
+            }
+            vdj_dirs.push(args[i].clone())
+        } else if arg == "--report" {
+            i += 1u64
+            if i >= args.len() {
+                return .Invalid { message: "Missing output path after --report" }
+            }
+            report_path = args[i].clone()
+        } else if arg == "--history-mode" {
+            i += 1u64
+            if i >= args.len() {
+                return .Invalid { message: "Missing value after --history-mode (prune|tombstone|skip)" }
+            }
+            let .Some(mode) = parse_history_mode(args[i]) else {
+                return .Invalid { message: "Invalid --history-mode '${args[i]}' (expected prune, tombstone, or skip)" }
+            }
+            options.history_mode = mode
+        } else if arg == "--purge-drive" {
+            i += 1u64
+            if i >= args.len() {
+                return .Invalid { message: "Missing drive letter after --purge-drive" }
+            }
+            let .Some(drv) = parse_drive_letter(args[i]) else {
+                return .Invalid { message: "Invalid drive letter '${args[i]}' after --purge-drive" }
+            }
+            options.retired_drives.push(drv)
+        } else if arg == "--restore" {
+            i += 1u64
+            if i >= args.len() {
+                return .Invalid { message: "Missing backup directory after --restore" }
+            }
+            restore_dir = args[i].clone()
+        } else {
+            return .Invalid { message: "Unknown argument: $arg (use --help for usage)" }
+        }
+        i += 1u64
+    }
+
+    if restore_dir != "" {
+        return .Restore { backup_dir: move restore_dir, force_while_running }
+    }
+    if do_list_backups {
+        return .ListBackups { vdj_dirs: move vdj_dirs }
+    }
+    if do_clean {
+        return .Clean { vdj_dirs: move vdj_dirs, options: move options, dry_run, force_while_running }
+    }
+    if do_scan {
+        return .Scan { vdj_dirs: move vdj_dirs, options: move options, report_path: move report_path }
+    }
+    .Invalid { message: "No command specified (use --scan, --clean, --list-backups, --restore, or no args for GUI)" }
+}
+
+priv fn help_text() -> str {
+    let s: str = "VDJ DB Cleaner v$APP_VERSION\n"
+    s.push("Permanently cleans VirtualDJ databases, folders, playlists, and history.\n\n")
+    s.push("Usage:\n")
+    s.push("  vdj-db-cleaner.exe                       Launch desktop GUI\n")
+    s.push("  vdj-db-cleaner.exe --scan [OPTIONS]      Audit databases without modifying files\n")
+    s.push("  vdj-db-cleaner.exe --clean [OPTIONS]     Backup and clean selected targets\n")
+    s.push("  vdj-db-cleaner.exe --list-backups [OPT]  List available timestamped backups\n")
+    s.push("  vdj-db-cleaner.exe --restore <DIR>       Restore files from a backup folder\n")
+    s.push("  vdj-db-cleaner.exe --version             Print version\n")
+    s.push("  vdj-db-cleaner.exe --help                Show this help\n\n")
+    s.push("Options:\n")
+    s.push("  --vdj-dir <DIR>              Scan specific VirtualDJ directory (repeatable)\n")
+    s.push("  --history-mode <MODE>        prune (default) | tombstone | skip\n")
+    s.push("  --include-hidden-netsearch   Remove netsearch:// entries flagged Flag=1\n")
+    s.push("  --include-netsearch          Remove all netsearch:// entries\n")
+    s.push("  --purge-drive <LETTER>       Opt in to purge tracks on unmounted drive (repeatable)\n")
+    s.push("  --no-missing                 Skip missing local files\n")
+    s.push("  --no-hidden                  Skip Flag=1 tracks that still exist on disk\n")
+    s.push("  --no-lists                   Skip dead .vdjfolder and .m3u playlist refs\n")
+    s.push("  --dry-run                    Preview --clean without touching any files\n")
+    s.push("  --report <FILE>              Export --scan report (.csv or .txt)\n")
+    s.push("  --force-while-running        Bypass VirtualDJ running check (use with caution)\n")
+    s
+}
+
+/// Runs a parsed non-GUI CLI action and returns process exit status (`0` = success).
+pub fn run_cli_action(
+    move action: CliAction,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, vdj_core.PlatformProbe, WinProbeSys } {
+    let _ = WinProbeSys.attach_console_if_needed()
+    match move action {
+        .LaunchGui => 0u8,
+        .ShowHelp => {
+            write_stdout(help_text())
+            0u8
+        },
+        .ShowVersion => {
+            write_stdout("VDJ DB Cleaner v$APP_VERSION\n")
+            0u8
+        },
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("Error: $message")
+            2u8
+        },
+        .Scan { vdj_dirs, options, report_path } => {
+            let report = vdj_core.run_scan(vdj_dirs.view_of())
+            let plan = vdj_core.build_plan(report, options, Set.new<u64>(), Set.new<u64>())
+            write_stdout(vdj_core.format_report_text(report, plan))
+            if report_path != "" {
+                let body = if vdj_core.ends_with_ignore_ascii_case(report_path, ".csv") {
+                    vdj_core.format_report_csv(report)
+                } else {
+                    vdj_core.format_report_text(report, plan)
+                }
+                let ok = try {
+                    std.sys.Fs.write_atomic(report_path, body)?
+                    true
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        std.sys.Stdio.eprintln("Failed to write report $path ($kind)")
+                        false
+                    },
+                }
+                if !ok { return 1u8 }
+                write_stdout("Report saved to: $report_path\n")
+            }
+            0u8
+        },
+        .Clean { vdj_dirs, options, dry_run, force_while_running } => {
+            let report = vdj_core.run_scan(vdj_dirs.view_of())
+            let plan = vdj_core.build_plan(report, options, Set.new<u64>(), Set.new<u64>())
+            write_stdout(vdj_core.format_report_text(report, plan))
+            if dry_run {
+                write_stdout("\n[DRY RUN] No files were modified.\n")
+                return 0u8
+            }
+            if plan.total_changes() == 0u64 {
+                write_stdout("\nNothing to clean.\n")
+                return 0u8
+            }
+            try {
+                let res = vdj_core.apply_plan(report, plan, APP_VERSION, force_while_running)?
+                write_stdout("\nBackup created: ${res.backup_dir}\n")
+                write_stdout("Modified ${res.files_modified} files: removed ${res.db_removed} DB entries, tombstoned ${res.db_tombstoned}, pruned ${res.list_removed} list refs and ${res.history_removed} history refs.\n")
+                0u8
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("Error: $err")
+                    1u8
+                },
+            }
+        },
+        .ListBackups { vdj_dirs } => {
+            let disc = vdj_core.discover_vdj_files(vdj_dirs.view_of(), vdj_core.PlatformProbe.mounted_drive_mask())
+            let root = vdj_core.backup_root_for(disc.primary_home)
+            let backups = vdj_core.list_backups(root)
+            if backups.len() == 0u64 {
+                write_stdout("No backups found under $root\n")
+                return 0u8
+            }
+            for i in 0..backups.len() {
+                let ts = backups[i].manifest.timestamp.clone()
+                let fc = backups[i].manifest.files.len()
+                let dir = backups[i].dir.clone()
+                let rem = backups[i].manifest.db_removed
+                let tomb = backups[i].manifest.db_tombstoned
+                let lrem = backups[i].manifest.list_removed
+                let hrem = backups[i].manifest.history_removed
+                write_stdout("$ts | $fc files | -$rem DB, ~$tomb tombstoned, -$lrem lists, -$hrem history | $dir\n")
+            }
+            0u8
+        },
+        .Restore { backup_dir, force_while_running } => {
+            try {
+                let count = vdj_core.restore_backup(backup_dir, force_while_running)?
+                write_stdout("Restored $count files from $backup_dir\n")
+                0u8
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("Error: $err")
+                    1u8
+                },
+            }
+        },
+    }
+}

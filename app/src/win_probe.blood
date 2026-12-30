@@ -1,0 +1,19 @@
+/// Native OS probe bridge (Win32 kernel32 on Windows, stub on Linux/macOS).
+namespace vdj_cleaner
+
+/// C FFI bindings to `app/c/vdj_win.c` (Windows) or `app/c/vdj_stub.c` (Linux/macOS).
+pub extern service WinProbeSys {
+    fn mounted_drives() -> u32 = "vdj_win_mounted_drives"
+    fn is_vdj_running() -> i32 = "vdj_win_is_vdj_running"
+    fn attach_console_if_needed() -> i32 = "vdj_win_attach_console_if_needed"
+}
+
+/// Live `vdj_core.PlatformProbe` implementation backed by `WinProbeSys`.
+pub layer LivePlatformProbe: vdj_core.PlatformProbe needs { WinProbeSys } {
+    fn mounted_drive_mask() -> u32 {
+        WinProbeSys.mounted_drives()
+    }
+    fn is_vdj_running() -> bool {
+        WinProbeSys.is_vdj_running() != 0i32
+    }
+}

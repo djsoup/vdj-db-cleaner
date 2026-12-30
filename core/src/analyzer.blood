@@ -1,0 +1,388 @@
+/// Cross-referencing analyzer and cleanup plan builder for VirtualDJ libraries.
+namespace vdj_core
+
+priv fn bump_map_count(mut m: Map<str, u64>, key: str) {
+    if key == "" { return }
+    let prev = std.Map.lookup_str(m, key) ?? 0u64
+    std.Map.insert_str_view(mut m, key, prev + 1u64)
+}
+
+priv fn ensure_drive_entry(
+    mut drives: Vec<DriveSummary>,
+    mut index_by_letter: Map<u8, u64>,
+    mounted_mask: u32,
+    letter: u8,
+) -> u64 {
+    let u = ascii_upper_byte(letter)
+    if index_by_letter.lookup(u) is .Some(idx) {
+        return idx
+    }
+    let idx = drives.len()
+    drives.push(DriveSummary {
+        letter: u,
+        mounted: is_drive_mounted(mounted_mask, u),
+    })
+    index_by_letter.insert(u, idx)
+    idx
+}
+
+priv fn cached_exists(mut cache: Map<str, bool>, key: str, resolved_path: str) -> bool needs { std.sys.Fs } {
+    if std.Map.lookup_str(cache, key) is .Some(hit) {
+        return hit
+    }
+    let ok = try {
+        std.sys.Fs.exists(resolved_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.Map.insert_str_view(mut cache, key, ok)
+    ok
+}
+
+/// Scans discovered VirtualDJ databases, folders, playlists, and history files, cross-referencing
+/// every entry to detect missing tracks, `Flag=1` ghosts, NetSearch entries, offline drives, and
+/// playlist/history resurrection counts.
+pub fn run_scan(extra_dirs: [str]) -> ScanReport needs { std.sys.Env, std.sys.Fs, PlatformProbe } {
+    let mounted_mask = PlatformProbe.mounted_drive_mask()
+    let vdj_running = PlatformProbe.is_vdj_running()
+    let disc = discover_vdj_files(extra_dirs, mounted_mask)
+
+    let report = ScanReport {
+        vdj_homes: disc.vdj_homes,
+        primary_home: disc.primary_home,
+        mounted_mask,
+        vdj_running,
+        db_files: disc.db_files,
+        list_files: disc.list_files,
+        songs: [],
+        list_entries: [],
+        drives: [],
+        warnings: disc.warnings,
+    }
+
+    let next_song_id: u64 = 1u64
+    let db_count = report.db_files.len()
+    for i in 0..db_count {
+        let db_path = report.db_files[i].path.clone()
+        let raw = try {
+            std.sys.Fs.read(db_path)?
+        } catch {
+            std.sys.IoError { path, kind: _ } => {
+                report.db_files[i].error_message = "Failed to read file"
+                report.warnings.push("Could not read database: $path")
+                continue
+            },
+        }
+        report.db_files[i].size_bytes = raw.len()
+        let parsed = try {
+            parse_database_xml(raw.view_of(), i, db_path, next_song_id)?
+        } catch {
+            CoreError.MalformedXml { path, detail } => {
+                report.db_files[i].error_message = detail.clone()
+                report.warnings.push("Skipping malformed database $path: $detail")
+                continue
+            },
+            _ => {
+                report.db_files[i].error_message = "Parse error"
+                continue
+            },
+        }
+        let (db_songs, updated_id) = move parsed
+        next_song_id = updated_id
+        report.db_files[i].entry_count = db_songs.len()
+        for s in move db_songs {
+            report.songs.push(move s)
+        }
+    }
+
+    let next_entry_id: u64 = 1u64
+    let list_count = report.list_files.len()
+    for i in 0..list_count {
+        let file_path = report.list_files[i].path.clone()
+        let kind = report.list_files[i].kind
+        let raw = try {
+            std.sys.Fs.read(file_path)?
+        } catch {
+            std.sys.IoError { path, kind: _ } => {
+                report.list_files[i].error_message = "Failed to read file"
+                report.warnings.push("Could not read list file: $path")
+                continue
+            },
+        }
+        report.list_files[i].size_bytes = raw.len()
+        match kind {
+            .VdjFolder => {
+                let parsed = try {
+                    parse_vdjfolder(raw.view_of(), i, file_path, next_entry_id)?
+                } catch {
+                    CoreError.MalformedXml { path, detail } => {
+                        report.list_files[i].error_message = detail.clone()
+                        report.warnings.push("Skipping malformed folder $path: $detail")
+                        continue
+                    },
+                    _ => {
+                        report.list_files[i].error_message = "Parse error"
+                        continue
+                    },
+                }
+                let (items, updated_id) = move parsed
+                next_entry_id = updated_id
+                report.list_files[i].entry_count = items.len()
+                for item in move items {
+                    report.list_entries.push(move item)
+                }
+            },
+            .PlaylistM3u | .HistoryM3u => {
+                let (items, updated_id) = parse_m3u(raw.view_of(), i, file_path, kind, next_entry_id)
+                next_entry_id = updated_id
+                report.list_files[i].entry_count = items.len()
+                for item in move items {
+                    report.list_entries.push(move item)
+                }
+            },
+            .MainDb | .DriveDb => (),
+        }
+    }
+
+    // Build resurrection reference maps across playlists/folders and history files.
+    let list_ref_counts = Map.new<str, u64>()
+    let history_ref_counts = Map.new<str, u64>()
+    let exists_cache = Map.new<str, bool>()
+    let drive_index = Map.new<u8, u64>()
+
+    let le_len = report.list_entries.len()
+    for i in 0..le_len {
+        if report.list_entries[i].raw_path == "" || report.list_entries[i].is_uri { continue }
+        if report.list_entries[i].kind is .HistoryM3u {
+            bump_map_count(mut history_ref_counts, report.list_entries[i].canonical_key)
+        } else {
+            bump_map_count(mut list_ref_counts, report.list_entries[i].canonical_key)
+        }
+        let e_drv = report.list_entries[i].drive_letter
+        if e_drv != 0u8 {
+            let d_idx = ensure_drive_entry(mut report.drives, mut drive_index, mounted_mask, e_drv)
+            report.drives[d_idx].list_ref_count += 1u64
+            if !report.drives[d_idx].mounted {
+                report.list_entries[i].is_offline_drive = true
+                report.offline_ref_count += 1u64
+                continue
+            }
+        }
+        let e_key = report.list_entries[i].canonical_key.clone()
+        let e_res = report.list_entries[i].resolved_path.clone()
+        let exists = cached_exists(mut exists_cache, e_key, e_res)
+        if !exists {
+            report.list_entries[i].is_dead = true
+            if report.list_entries[i].kind is .HistoryM3u {
+                report.dead_history_count += 1u64
+            } else {
+                report.dead_list_count += 1u64
+            }
+        }
+    }
+
+    // Classify every database song record.
+    let s_len = report.songs.len()
+    report.total_songs = s_len
+    for i in 0..s_len {
+        let key = report.songs[i].canonical_key.clone()
+        let lrefs = std.Map.lookup_str(list_ref_counts, key) ?? 0u64
+        let hrefs = std.Map.lookup_str(history_ref_counts, key) ?? 0u64
+        report.songs[i].list_refs = lrefs
+        report.songs[i].history_refs = hrefs
+
+        if report.songs[i].is_netsearch {
+            report.songs[i].issue = .Some(.NetSearchGhost)
+            report.netsearch_count += 1u64
+            if flag_is_hidden(report.songs[i].flag) {
+                report.netsearch_hidden_count += 1u64
+            }
+            continue
+        }
+        if report.songs[i].is_uri || report.songs[i].raw_path == "" {
+            report.songs[i].issue = .None
+            continue
+        }
+
+        let drv = report.songs[i].drive_letter
+        if drv != 0u8 {
+            let d_idx = ensure_drive_entry(mut report.drives, mut drive_index, mounted_mask, drv)
+            report.drives[d_idx].song_count += 1u64
+            if report.songs[i].poi_count > 0u64 {
+                report.drives[d_idx].poi_song_count += 1u64
+            }
+            if !report.drives[d_idx].mounted {
+                report.songs[i].is_offline_drive = true
+                report.songs[i].issue = .Some(.OfflineDrive)
+                report.offline_song_count += 1u64
+                continue
+            }
+        }
+
+        let s_res = report.songs[i].resolved_path.clone()
+        let exists = cached_exists(mut exists_cache, key, s_res)
+        report.songs[i].file_exists = exists
+        if !exists {
+            report.songs[i].issue = .Some(.MissingLocal)
+            report.missing_count += 1u64
+        } else if flag_is_hidden(report.songs[i].flag) {
+            report.songs[i].issue = .Some(.HiddenRemoved)
+            report.hidden_count += 1u64
+        } else {
+            report.songs[i].issue = .None
+        }
+    }
+
+    report.drives.sort_by { a, b => a.letter.cmp(b.letter) }
+    move report
+}
+
+/// Builds a surgical cleanup plan from a `ScanReport`, options, and user deselections.
+pub fn build_plan(
+    report: ScanReport,
+    options: CleanupOptions,
+    deselected_song_ids: Set<u64>,
+    deselected_list_ids: Set<u64>,
+) -> CleanPlan {
+    let song_actions: Vec<SongAction> = Vec.filled(report.songs.len(), SongAction.Keep)
+    let list_remove: Vec<bool> = Vec.filled(report.list_entries.len(), false)
+
+    let history_keys = Set.new<str>()
+    for entry in report.list_entries {
+        if entry.kind is .HistoryM3u && entry.canonical_key != "" {
+            let _ = history_keys.insert_str_view(entry.canonical_key)
+        }
+    }
+
+    let db_remove_count: u64 = 0u64
+    let db_tombstone_count: u64 = 0u64
+    let list_remove_count: u64 = 0u64
+    let history_remove_count: u64 = 0u64
+    let resurrection_warnings: u64 = 0u64
+
+    let db_rem_per_file: Vec<u64> = Vec.filled(report.db_files.len(), 0u64)
+    let db_tomb_per_file: Vec<u64> = Vec.filled(report.db_files.len(), 0u64)
+    let list_rem_per_file: Vec<u64> = Vec.filled(report.list_files.len(), 0u64)
+    let purged_dead_keys = Set.new<str>()
+
+    for i in 0..report.songs.len() {
+        if is_db_excluded(options, report.songs[i].db_path) { continue }
+        if deselected_song_ids.contains(report.songs[i].id) { continue }
+        let .Some(issue) = report.songs[i].issue else { continue }
+        let db_idx = report.songs[i].db_index
+        let s_flag = report.songs[i].flag
+        match issue {
+            .MissingLocal => {
+                if !options.clean_missing { continue }
+                let in_history = history_keys.contains_str(report.songs[i].canonical_key)
+                if (options.history_mode is .TombstoneKeepHistory) && in_history {
+                    if !flag_is_hidden(s_flag) {
+                        song_actions[i] = .Tombstone
+                        db_tombstone_count += 1u64
+                        db_tomb_per_file[db_idx] += 1u64
+                    }
+                } else {
+                    song_actions[i] = .Remove
+                    db_remove_count += 1u64
+                    db_rem_per_file[db_idx] += 1u64
+                    let _ = purged_dead_keys.insert_str_view(report.songs[i].canonical_key)
+                    if (options.history_mode is .SkipHistory) && in_history {
+                        resurrection_warnings += 1u64
+                    }
+                }
+            },
+            .HiddenRemoved => {
+                if !options.clean_hidden_flag { continue }
+                song_actions[i] = .Remove
+                db_remove_count += 1u64
+                db_rem_per_file[db_idx] += 1u64
+            },
+            .NetSearchGhost => {
+                let want = match options.netsearch_mode {
+                    .Keep => false,
+                    .HiddenOnly => flag_is_hidden(s_flag),
+                    .All => true,
+                }
+                if !want { continue }
+                song_actions[i] = .Remove
+                db_remove_count += 1u64
+                db_rem_per_file[db_idx] += 1u64
+                let _ = purged_dead_keys.insert_str_view(report.songs[i].canonical_key)
+            },
+            .OfflineDrive => {
+                if !is_drive_retired(options, report.songs[i].drive_letter) { continue }
+                song_actions[i] = .Remove
+                db_remove_count += 1u64
+                db_rem_per_file[db_idx] += 1u64
+                let _ = purged_dead_keys.insert_str_view(report.songs[i].canonical_key)
+            },
+            .DeadListRef | .DeadHistoryRef => (),
+        }
+    }
+
+    for i in 0..report.list_entries.len() {
+        if deselected_list_ids.contains(report.list_entries[i].id) { continue }
+        let is_retired = report.list_entries[i].is_offline_drive && is_drive_retired(options, report.list_entries[i].drive_letter)
+        let is_target = report.list_entries[i].is_dead || is_retired || (report.list_entries[i].is_uri && purged_dead_keys.contains_str(report.list_entries[i].canonical_key))
+        if !is_target { continue }
+        let f_idx = report.list_entries[i].file_index
+        match report.list_entries[i].kind {
+            .HistoryM3u => {
+                if !(options.history_mode is .PruneAll) { continue }
+                list_remove[i] = true
+                history_remove_count += 1u64
+                list_rem_per_file[f_idx] += 1u64
+            },
+            .VdjFolder | .PlaylistM3u => {
+                if !options.clean_dead_lists && !is_retired { continue }
+                list_remove[i] = true
+                list_remove_count += 1u64
+                list_rem_per_file[f_idx] += 1u64
+            },
+            .MainDb | .DriveDb => (),
+        }
+    }
+
+    let files: Vec<PlannedFile> = []
+    for i in 0..report.db_files.len() {
+        let rem = db_rem_per_file[i]
+        let tomb = db_tomb_per_file[i]
+        if rem > 0u64 || tomb > 0u64 {
+            files.push(PlannedFile {
+                path: report.db_files[i].path.clone(),
+                kind: report.db_files[i].kind,
+                remove_count: rem,
+                tombstone_count: tomb,
+            })
+        }
+    }
+    for i in 0..report.list_files.len() {
+        let rem = list_rem_per_file[i]
+        if rem > 0u64 {
+            files.push(PlannedFile {
+                path: report.list_files[i].path.clone(),
+                kind: report.list_files[i].kind,
+                remove_count: rem,
+                tombstone_count: 0u64,
+            })
+        }
+    }
+
+    let backup_dir_hint: str = if report.primary_home != "" {
+        join_path(report.primary_home, BACKUP_FOLDER_NAME)
+    } else {
+        BACKUP_FOLDER_NAME
+    }
+
+    CleanPlan {
+        files,
+        song_actions,
+        list_remove,
+        db_remove_count,
+        db_tombstone_count,
+        list_remove_count,
+        history_remove_count,
+        resurrection_warnings,
+        backup_dir_hint,
+    }
+}
