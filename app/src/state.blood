@@ -507,7 +507,7 @@ priv fn toggle_u8_list(mut list: Vec<u8>, letter: u8) {
     list = move next
 }
 
-priv fn sync_work_progress(mut w: WorkState, p: vdj_core.WorkProgress) {
+priv fn sync_work_progress(mut w: WorkState, move p: vdj_core.WorkProgress) {
     w.phase_label = p.phase_label
     w.detail = p.detail
     w.current = p.current
