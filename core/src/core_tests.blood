@@ -141,7 +141,7 @@ test "full scan, clean, history modes, offline drive protection, and restore rou
         put_file("$home/Folders/Crate.vdjfolder", folder_orig)?
         put_file("$home/History/2026-01-01.m3u", hist_orig)?
 
-        let dirs: Vec<str> = [home]
+        let dirs: Vec<str> = [home.clone()]
         let report = vdj_core.run_scan(dirs.view_of())
         assert report.missing_count == 1u64
         assert report.hidden_count == 1u64
