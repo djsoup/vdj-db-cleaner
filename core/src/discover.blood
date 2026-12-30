@@ -261,6 +261,7 @@ pub fn discover_vdj_files(extra_dirs: [str], mounted_mask: u32) -> Discovery nee
 /// Runs default Quick Scan discovery and merges in any saved custom database folders.
 pub fn discover_merged_vdj_files(custom_dirs: [str], mounted_mask: u32) -> Discovery needs { std.sys.Env, std.sys.Fs } {
     let base = discover_vdj_files([], mounted_mask)
+    let base_primary = base.primary_home
     let homes = base.vdj_homes
     let db_files = base.db_files
     let list_files = base.list_files
@@ -286,8 +287,8 @@ pub fn discover_merged_vdj_files(custom_dirs: [str], mounted_mask: u32) -> Disco
         add_home_files(t, .DriveDb, mut db_files, mut seen_dbs, mut list_files, mut seen_lists, mut warnings)
     }
 
-    let primary_home: str = if base.primary_home != "" {
-        base.primary_home
+    let primary_home: str = if base_primary != "" {
+        base_primary
     } else if homes.len() > 0u64 {
         homes[0u64].clone()
     } else {
@@ -319,7 +320,7 @@ pub fn discover_from_db_paths(db_paths: [str]) -> Discovery needs { std.sys.Env,
         if p == "" || !safe_exists(p) { continue }
         let dir = parent_dir(p)
         let dir_key = canonical_key(dir)
-        let is_main = default_home_keys.contains(dir_key)
+        let is_main = default_home_keys.contains_str(dir_key)
         if is_main && preferred_primary == "" {
             preferred_primary = dir.clone()
         }

@@ -475,8 +475,10 @@ priv fn apply_selected_scan_dbs(mut s: AppState) needs { std.sys.Env, std.sys.Fs
     }
     for prev_ex in s.settings.excluded_dbs {
         let pk = vdj_core.canonical_key(prev_ex)
-        if !found_default_keys.contains_str(pk) && seen_excluded.insert(move pk) {
-            new_excluded_dbs.push(prev_ex.clone())
+        if !found_default_keys.contains_str(pk) {
+            if seen_excluded.insert(move pk) {
+                new_excluded_dbs.push(prev_ex.clone())
+            }
         }
     }
 

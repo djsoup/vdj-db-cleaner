@@ -31,7 +31,7 @@ priv fn should_skip_deep_dir(name: str) -> bool {
         || std.text.eq_ignore_ascii_case(name, "Program Files")
         || std.text.eq_ignore_ascii_case(name, "Program Files (x86)")
         || std.text.eq_ignore_ascii_case(name, "ProgramData")
-        || std.text.eq_ignore_ascii_case(name, "$Recycle.Bin")
+        || std.text.eq_ignore_ascii_case(name, r"$Recycle.Bin")
         || std.text.eq_ignore_ascii_case(name, "System Volume Information")
         || std.text.eq_ignore_ascii_case(name, "PerfLogs")
         || std.text.eq_ignore_ascii_case(name, "Recovery")
