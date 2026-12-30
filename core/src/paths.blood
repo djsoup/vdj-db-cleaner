@@ -193,7 +193,7 @@ pub fn canonical_key(resolved_path: str) -> str {
     while end > 3u64 && norm.byte(end - 1u64) == '\\' {
         end -= 1u64
     }
-    std.text.ascii_lower_str(norm[0u64..end])
+    std.text.ascii_lower_str(norm[0u64..end].clone())
 }
 
 /// True when `p` looks like a `.vdjfolder` file.
