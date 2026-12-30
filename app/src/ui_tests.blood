@@ -185,6 +185,10 @@ test "scan databases modal runs deep scan steps, stops early keeping findings, a
         assert state.scan_modal.stopped_early
         assert state.scan_modal.found_dbs.len() == 1u64
         assert vdj_cleaner.selected_found_db_count(state.scan_modal) == 1u64
+        ui.dispatch_with(mut scene, mut state, .SelectNoneFoundDbs, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert vdj_cleaner.selected_found_db_count(state.scan_modal) == 0u64
+        ui.dispatch_with(mut scene, mut state, .SelectAllFoundDbs, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert vdj_cleaner.selected_found_db_count(state.scan_modal) == 1u64
         let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
 
         // Load Selected replaces the active scan set incrementally and picks up sibling History/.
@@ -248,5 +252,109 @@ test "deferred startup scan and quick scan modal render live progress bars until
         assert state.scan_modal.stage is .Results
         assert !state.scan_modal.quick_pending
         let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+    }
+}
+
+test "select all, clear, and row checkboxes work across NetSearch, Offline Drives, and disabled policies" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false),
+        vdj_cleaner.MockDesktopBridge,
+    } {
+        let db = "<VirtualDJ_Database>\n"
+        db.push("  <Song FilePath=\"/music/gone.mp3\" Flag=\"16\" />\n")
+        db.push("  <Song FilePath=\"netsearch://td999\" Flag=\"256\" />\n")
+        db.push("  <Song FilePath=\"Z:\\USB\\track.mp3\" Flag=\"0\" />\n")
+        db.push("</VirtualDJ_Database>\n")
+        put_text("/vdj/database.xml", db)?
+        put_text("/vdj/History/2026-01-01.m3u", "#EXTM3U\n/music/gone.mp3\nZ:\\USB\\track.mp3\n")?
+
+        let init_dirs: Vec<str> = ["/vdj"]
+        let state = vdj_cleaner.init_app_state(move init_dirs)
+        let scene = ui.Scene.open<vdj_cleaner.Msg>(256u64, 1180.0, 780.0)
+        scene.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        ui.dispatch_with(mut scene, mut state, .StartInitialScan, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        let guard: u64 = 0u64
+        while state.work.active && guard < 100u64 {
+            let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+            let wtok = state.work.token
+            ui.dispatch_with(mut scene, mut state, .StepWork(wtok), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+            guard += 1u64
+        }
+        assert !state.work.active
+        assert state.plan.db_remove_count == 1u64
+        assert state.plan.history_remove_count == 1u64
+
+        let missing_idx: u64 = 0u64
+        let ns_idx: u64 = 0u64
+        let off_idx: u64 = 0u64
+        let ns_id: u64 = 0u64
+        for i in 0..state.report.songs.len() {
+            let .Some(iss) = state.report.songs[i].issue else { continue }
+            match iss {
+                .MissingLocal => { missing_idx = i },
+                .NetSearchGhost => {
+                    ns_idx = i
+                    ns_id = state.report.songs[i].id
+                },
+                .OfflineDrive => { off_idx = i },
+                .HiddenRemoved | .DeadListRef | .DeadHistoryRef => (),
+            }
+        }
+        assert ns_id > 0u64
+        let off_hist_idx: u64 = 0u64
+        let found_off_hist = false
+        for i in 0..state.report.list_entries.len() {
+            if state.report.list_entries[i].is_offline_drive {
+                off_hist_idx = i
+                found_off_hist = true
+            }
+        }
+        assert found_off_hist
+
+        // NetSearch tab (4): unchecked under default Keep -> Select All -> Clear -> Row toggle -> policy reset clears override.
+        ui.dispatch_with(mut scene, mut state, .SelectTab(4u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert !vdj_cleaner.song_is_selected(state, ns_idx)
+        ui.dispatch_with(mut scene, mut state, .SelectAllVisible, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert vdj_cleaner.song_is_selected(state, ns_idx)
+        assert state.plan.db_remove_count == 2u64
+        ui.dispatch_with(mut scene, mut state, .DeselectAllVisible, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert !vdj_cleaner.song_is_selected(state, ns_idx)
+        assert state.plan.db_remove_count == 1u64
+        ui.dispatch_with(mut scene, mut state, .ToggleSongSelect(ns_id), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert vdj_cleaner.song_is_selected(state, ns_idx)
+        assert state.plan.db_remove_count == 2u64
+        ui.dispatch_with(mut scene, mut state, .SetNetSearchMode(0u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert !vdj_cleaner.song_is_selected(state, ns_idx)
+        assert state.plan.db_remove_count == 1u64
+
+        // Offline Drives tab (5): song and history ref unchecked -> Select All -> Clear.
+        ui.dispatch_with(mut scene, mut state, .SelectTab(5u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert !vdj_cleaner.song_is_selected(state, off_idx)
+        assert !vdj_cleaner.list_is_selected(state, off_hist_idx)
+        ui.dispatch_with(mut scene, mut state, .SelectAllVisible, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert vdj_cleaner.song_is_selected(state, off_idx)
+        assert vdj_cleaner.list_is_selected(state, off_hist_idx)
+        assert state.plan.db_remove_count == 2u64
+        assert state.plan.history_remove_count == 2u64
+        ui.dispatch_with(mut scene, mut state, .DeselectAllVisible, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert !vdj_cleaner.song_is_selected(state, off_idx)
+        assert !vdj_cleaner.list_is_selected(state, off_hist_idx)
+        assert state.plan.db_remove_count == 1u64
+        assert state.plan.history_remove_count == 1u64
+
+        // Missing tab (1): Clear -> Select All.
+        ui.dispatch_with(mut scene, mut state, .SelectTab(1u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        ui.dispatch_with(mut scene, mut state, .DeselectAllVisible, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert !vdj_cleaner.song_is_selected(state, missing_idx)
+        assert state.plan.db_remove_count == 0u64
+        ui.dispatch_with(mut scene, mut state, .SelectAllVisible, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert vdj_cleaner.song_is_selected(state, missing_idx)
+        assert state.plan.db_remove_count == 1u64
     }
 }

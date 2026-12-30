@@ -327,3 +327,68 @@ test "incremental AuditSession, CleanSession, and RestoreSession report monotoni
         assert std.sys.Fs.read_text("/vdj/database.xml")? == db_orig
     }
 }
+
+test "build_plan_with_selection overrides NetSearch, OfflineDrive, History, and deselections" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false) } {
+        put_file("/music/live.mp3", "audio")?
+        let db = "<VirtualDJ_Database>\n"
+        db.push("  <Song FilePath=\"/music/live.mp3\" Flag=\"0\" />\n")
+        db.push("  <Song FilePath=\"/music/gone.mp3\" Flag=\"16\" />\n")
+        db.push("  <Song FilePath=\"netsearch://td999\" Flag=\"256\" />\n")
+        db.push("  <Song FilePath=\"Z:\\USB\\set.mp3\" Flag=\"0\" />\n")
+        db.push("</VirtualDJ_Database>\n")
+        put_file("/vdj/database.xml", db)?
+        put_file("/vdj/History/2026-01-01.m3u", "#EXTM3U\n/music/gone.mp3\n")?
+
+        let dirs: Vec<str> = ["/vdj"]
+        let report = vdj_core.run_scan(dirs.view_of())
+
+        let default_plan = vdj_core.build_plan(report, vdj_core.CleanupOptions.defaults(), Set.new<u64>(), Set.new<u64>())
+        assert default_plan.db_remove_count == 1u64
+        assert default_plan.history_remove_count == 1u64
+
+        let missing_idx: u64 = 0u64
+        let ns_idx: u64 = 0u64
+        let off_idx: u64 = 0u64
+        let missing_id: u64 = 0u64
+        let ns_id: u64 = 0u64
+        let off_id: u64 = 0u64
+        for i in 0..report.songs.len() {
+            let .Some(iss) = report.songs[i].issue else { continue }
+            match iss {
+                .MissingLocal => {
+                    missing_idx = i
+                    missing_id = report.songs[i].id
+                },
+                .NetSearchGhost => {
+                    ns_idx = i
+                    ns_id = report.songs[i].id
+                },
+                .OfflineDrive => {
+                    off_idx = i
+                    off_id = report.songs[i].id
+                },
+                .HiddenRemoved | .DeadListRef | .DeadHistoryRef => (),
+            }
+        }
+        assert missing_id > 0u64 && ns_id > 0u64 && off_id > 0u64
+        assert report.list_entries.len() == 1u64
+        let hist_id = report.list_entries[0u64].id
+
+        let sel = vdj_core.PlanSelection.empty()
+        let _ = sel.selected_songs.insert(ns_id)
+        let _ = sel.selected_songs.insert(off_id)
+        let _ = sel.selected_lists.insert(hist_id)
+        let _ = sel.deselected_songs.insert(missing_id)
+
+        let opts = vdj_core.CleanupOptions { history_mode: .TombstoneKeepHistory, ..vdj_core.CleanupOptions.defaults() }
+        let plan = vdj_core.build_plan_with_selection(report, opts, sel)
+        assert plan.db_remove_count == 2u64
+        assert plan.db_tombstone_count == 0u64
+        assert plan.history_remove_count == 1u64
+        assert plan.song_actions[missing_idx] is .Keep
+        assert plan.song_actions[ns_idx] is .Remove
+        assert plan.song_actions[off_idx] is .Remove
+        assert plan.list_remove[0u64]
+    }
+}

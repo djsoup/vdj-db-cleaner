@@ -582,6 +582,35 @@ pub fn build_plan(
     deselected_song_ids: Set<u64>,
     deselected_list_ids: Set<u64>,
 ) -> CleanPlan {
+    let empty_songs = Set.new<u64>()
+    let empty_lists = Set.new<u64>()
+    build_plan_core(report, options, empty_songs, empty_lists, deselected_song_ids, deselected_list_ids)
+}
+
+/// Builds a surgical cleanup plan from a `ScanReport`, options, and explicit per-item selection overrides.
+pub fn build_plan_with_selection(
+    report: ScanReport,
+    options: CleanupOptions,
+    selection: PlanSelection,
+) -> CleanPlan {
+    build_plan_core(
+        report,
+        options,
+        selection.selected_songs,
+        selection.selected_lists,
+        selection.deselected_songs,
+        selection.deselected_lists,
+    )
+}
+
+priv fn build_plan_core(
+    report: ScanReport,
+    options: CleanupOptions,
+    selected_song_ids: Set<u64>,
+    selected_list_ids: Set<u64>,
+    deselected_song_ids: Set<u64>,
+    deselected_list_ids: Set<u64>,
+) -> CleanPlan {
     let song_actions: Vec<SongAction> = Vec.filled(report.songs.len(), SongAction.Keep)
     let list_remove: Vec<bool> = Vec.filled(report.list_entries.len(), false)
 
@@ -604,20 +633,27 @@ pub fn build_plan(
     let purged_dead_keys = Set.new<str>()
 
     for i in 0..report.songs.len() {
-        if is_db_excluded(options, report.songs[i].db_path) { continue }
-        if deselected_song_ids.contains(report.songs[i].id) { continue }
+        let song_id = report.songs[i].id
+        if deselected_song_ids.contains(song_id) { continue }
+        let forced = selected_song_ids.contains(song_id)
+        if !forced && is_db_excluded(options, report.songs[i].db_path) { continue }
         let .Some(issue) = report.songs[i].issue else { continue }
         let db_idx = report.songs[i].db_index
         let s_flag = report.songs[i].flag
         match issue {
             .MissingLocal => {
-                if !options.clean_missing { continue }
+                if !forced && !options.clean_missing { continue }
                 let in_history = history_keys.contains_str(report.songs[i].canonical_key)
                 if (options.history_mode is .TombstoneKeepHistory) && in_history {
                     if !flag_is_hidden(s_flag) {
                         song_actions[i] = .Tombstone
                         db_tombstone_count += 1u64
                         db_tomb_per_file[db_idx] += 1u64
+                    } else if forced {
+                        song_actions[i] = .Remove
+                        db_remove_count += 1u64
+                        db_rem_per_file[db_idx] += 1u64
+                        let _ = purged_dead_keys.insert_str_view(report.songs[i].canonical_key)
                     }
                 } else {
                     song_actions[i] = .Remove
@@ -630,13 +666,13 @@ pub fn build_plan(
                 }
             },
             .HiddenRemoved => {
-                if !options.clean_hidden_flag { continue }
+                if !forced && !options.clean_hidden_flag { continue }
                 song_actions[i] = .Remove
                 db_remove_count += 1u64
                 db_rem_per_file[db_idx] += 1u64
             },
             .NetSearchGhost => {
-                let want = match options.netsearch_mode {
+                let want = forced || match options.netsearch_mode {
                     .Keep => false,
                     .HiddenOnly => flag_is_hidden(s_flag),
                     .All => true,
@@ -648,7 +684,7 @@ pub fn build_plan(
                 let _ = purged_dead_keys.insert_str_view(report.songs[i].canonical_key)
             },
             .OfflineDrive => {
-                if !is_drive_retired(options, report.songs[i].drive_letter) { continue }
+                if !forced && !is_drive_retired(options, report.songs[i].drive_letter) { continue }
                 song_actions[i] = .Remove
                 db_remove_count += 1u64
                 db_rem_per_file[db_idx] += 1u64
@@ -659,20 +695,25 @@ pub fn build_plan(
     }
 
     for i in 0..report.list_entries.len() {
-        if deselected_list_ids.contains(report.list_entries[i].id) { continue }
+        let entry_id = report.list_entries[i].id
+        if deselected_list_ids.contains(entry_id) { continue }
+        let forced = selected_list_ids.contains(entry_id)
         let is_retired = report.list_entries[i].is_offline_drive && is_drive_retired(options, report.list_entries[i].drive_letter)
-        let is_target = report.list_entries[i].is_dead || is_retired || (report.list_entries[i].is_uri && purged_dead_keys.contains_str(report.list_entries[i].canonical_key))
+        let is_target = report.list_entries[i].is_dead
+            || is_retired
+            || (forced && report.list_entries[i].is_offline_drive)
+            || (report.list_entries[i].is_uri && purged_dead_keys.contains_str(report.list_entries[i].canonical_key))
         if !is_target { continue }
         let f_idx = report.list_entries[i].file_index
         match report.list_entries[i].kind {
             .HistoryM3u => {
-                if !(options.history_mode is .PruneAll) { continue }
+                if !forced && !(options.history_mode is .PruneAll) { continue }
                 list_remove[i] = true
                 history_remove_count += 1u64
                 list_rem_per_file[f_idx] += 1u64
             },
             .VdjFolder | .PlaylistM3u => {
-                if !options.clean_dead_lists && !is_retired { continue }
+                if !forced && !options.clean_dead_lists && !is_retired { continue }
                 list_remove[i] = true
                 list_remove_count += 1u64
                 list_rem_per_file[f_idx] += 1u64

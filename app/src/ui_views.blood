@@ -36,43 +36,6 @@ priv fn display_list_title(e: vdj_core.ListEntryRef) -> str {
     }
 }
 
-priv fn song_is_checked(s: AppState, song_idx: u64) -> bool {
-    if s.deselected_songs.contains(s.report.songs[song_idx].id) {
-        return false
-    }
-    let .Some(issue) = s.report.songs[song_idx].issue else { return false }
-    if vdj_core.is_db_excluded(s.options, s.report.songs[song_idx].db_path) {
-        return false
-    }
-    match issue {
-        .MissingLocal => s.options.clean_missing,
-        .HiddenRemoved => s.options.clean_hidden_flag,
-        .NetSearchGhost => match s.options.netsearch_mode {
-            .Keep => false,
-            .HiddenOnly => vdj_core.flag_is_hidden(s.report.songs[song_idx].flag),
-            .All => true,
-        },
-        .OfflineDrive => vdj_core.is_drive_retired(s.options, s.report.songs[song_idx].drive_letter),
-        .DeadListRef | .DeadHistoryRef => false,
-    }
-}
-
-priv fn list_is_checked(s: AppState, entry_idx: u64) -> bool {
-    if s.deselected_lists.contains(s.report.list_entries[entry_idx].id) {
-        return false
-    }
-    let is_retired = s.report.list_entries[entry_idx].is_offline_drive
-        && vdj_core.is_drive_retired(s.options, s.report.list_entries[entry_idx].drive_letter)
-    if !s.report.list_entries[entry_idx].is_dead && !is_retired {
-        return false
-    }
-    match s.report.list_entries[entry_idx].kind {
-        .HistoryM3u => s.options.history_mode is .PruneAll,
-        .VdjFolder | .PlaylistM3u => s.options.clean_dead_lists || is_retired,
-        .MainDb | .DriveDb => false,
-    }
-}
-
 priv struct KpiCardSpec {
     key: str
     title: str
@@ -243,7 +206,7 @@ priv fn draw_song_row(
     path_st: ui.StyleId,
 ) {
     let song_id = s.report.songs[song_idx].id
-    let checked = song_is_checked(s, song_idx)
+    let checked = song_is_selected(s, song_idx)
     let title = display_song_title(s.report.songs[song_idx])
     let path = s.report.songs[song_idx].resolved_path.clone()
     let flag = s.report.songs[song_idx].flag
@@ -307,7 +270,7 @@ priv fn draw_list_row(
     path_st: ui.StyleId,
 ) {
     let entry_id = s.report.list_entries[entry_idx].id
-    let checked = list_is_checked(s, entry_idx)
+    let checked = list_is_selected(s, entry_idx)
     let title = display_list_title(s.report.list_entries[entry_idx])
     let src_name = vdj_core.file_name_of(s.report.list_entries[entry_idx].file_path)
     let path_line = "${s.report.list_entries[entry_idx].resolved_path}  (in $src_name)"
@@ -370,11 +333,18 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
 
     let visible = collect_visible_rows(s)
     let total = visible.len()
+    let selected_visible: u64 = 0u64
+    for i in 0..total {
+        match visible[i] {
+            .SongRow { index } => if song_is_selected(s, index) { selected_visible += 1u64 },
+            .ListRow { index } => if list_is_selected(s, index) { selected_visible += 1u64 },
+        }
+    }
     let max_page = if total == 0u64 { 0u64 } else { (total - 1u64) / PAGE_SIZE }
     let cur_page = if s.page > max_page { max_page } else { s.page }
     let start_idx = cur_page * PAGE_SIZE
     let end_idx = if total - start_idx < PAGE_SIZE { total } else { start_idx + PAGE_SIZE }
-    let btn_sm = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+    let btn_sm = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.work.active || total == 0u64 }
 
     v.col("inspector", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
         ui.kit.tabs(mut v, "tabs", TAB_LABELS, tab_to_index(s.tab), .Underline, .Dark) { idx =>
@@ -397,7 +367,7 @@ priv fn draw_inspector(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
             let range_txt = if total == 0u64 {
                 "0 matching items"
             } else {
-                "Showing ${start_idx + 1u64}-${end_idx} of $total items"
+                "Showing ${start_idx + 1u64}-${end_idx} of $total items  |  $selected_visible selected"
             }
             v.text("count", range_txt, muted_st)
             v.space()
@@ -734,8 +704,9 @@ priv fn draw_scan_modal(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
                 v.row("res_toolbar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     v.text("res_summary", "${s.scan_modal.found_dbs.len()} database(s) found  (${s.scan_modal.dirs_scanned} folder(s) checked)", muted_st)
                     v.space()
-                    ui.kit.button(mut v, "res_all", "Select All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .SelectAllFoundDbs)
-                    ui.kit.button(mut v, "res_none", "Select None", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .SelectNoneFoundDbs)
+                    let res_btn_disabled = s.scan_modal.found_dbs.len() == 0u64
+                    ui.kit.button(mut v, "res_all", "Select All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: res_btn_disabled }, .Dark, .SelectAllFoundDbs)
+                    ui.kit.button(mut v, "res_none", "Select None", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: res_btn_disabled }, .Dark, .SelectNoneFoundDbs)
                 }
                 if s.scan_modal.found_dbs.len() == 0u64 {
                     v.col("no_res", ui.Box { w: .Fill, gap: 4.0, style: item_st }) { mut v =>

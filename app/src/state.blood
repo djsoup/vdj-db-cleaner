@@ -139,8 +139,7 @@ pub struct AppState {
     pub work: WorkState
     pub report: vdj_core.ScanReport
     pub options: vdj_core.CleanupOptions
-    pub deselected_songs: Set<u64>
-    pub deselected_lists: Set<u64>
+    pub selection: vdj_core.PlanSelection
     pub plan: vdj_core.CleanPlan
     pub tab: ActiveTab = .AllIssues
     pub search_query: str = ""
@@ -305,9 +304,9 @@ priv fn preselect_found_dbs(mut m: ScanModalState, excluded_dbs: [str]) {
     m.selected_db_keys = move next
 }
 
-/// Rebuilds `state.plan` from current scan report, options, and deselections.
+/// Rebuilds `state.plan` from current scan report, options, and selection overrides.
 pub fn recompute_plan(mut s: AppState) {
-    s.plan = vdj_core.build_plan(s.report, s.options, s.deselected_songs, s.deselected_lists)
+    s.plan = vdj_core.build_plan_with_selection(s.report, s.options, s.selection)
 }
 
 /// Initializes `AppState` immediately so the desktop window renders a live progress bar before the first scan runs.
@@ -343,8 +342,7 @@ pub fn init_app_state(move extra_dirs: Vec<str>) -> AppState needs { std.sys.Env
         work,
         report: vdj_core.empty_scan_report(),
         options,
-        deselected_songs: Set.new<u64>(),
-        deselected_lists: Set.new<u64>(),
+        selection: vdj_core.PlanSelection.empty(),
         plan: vdj_core.empty_clean_plan(),
         backups: [],
         status_msg: "Scanning VirtualDJ library...",
@@ -404,9 +402,85 @@ pub fn collect_visible_rows(s: AppState) -> Vec<RowRef> {
     out
 }
 
-priv fn toggle_u64(mut set: Set<u64>, val: u64) {
-    if !set.remove(val) {
-        let _ = set.insert(val)
+/// True when song at `song_idx` is currently included in the active cleanup plan.
+pub fn song_is_selected(s: AppState, song_idx: u64) -> bool {
+    song_idx < s.plan.song_actions.len() && !(s.plan.song_actions[song_idx] is .Keep)
+}
+
+/// True when list/history entry at `entry_idx` is currently included in the active cleanup plan.
+pub fn list_is_selected(s: AppState, entry_idx: u64) -> bool {
+    entry_idx < s.plan.list_remove.len() && s.plan.list_remove[entry_idx]
+}
+
+priv fn find_song_index(s: AppState, id: u64) -> Option<u64> {
+    for i in 0..s.report.songs.len() {
+        if s.report.songs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_list_index(s: AppState, id: u64) -> Option<u64> {
+    for i in 0..s.report.list_entries.len() {
+        if s.report.list_entries[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn clear_song_overrides_by_issue(mut s: AppState, target: vdj_core.IssueKind) {
+    for i in 0..s.report.songs.len() {
+        let .Some(iss) = s.report.songs[i].issue else { continue }
+        if iss == target {
+            let id = s.report.songs[i].id
+            let _ = s.selection.selected_songs.remove(id)
+            let _ = s.selection.deselected_songs.remove(id)
+        }
+    }
+}
+
+priv fn clear_list_overrides_for_history(mut s: AppState, history_only: bool) {
+    for i in 0..s.report.list_entries.len() {
+        let matches_kind = match s.report.list_entries[i].kind {
+            .HistoryM3u => history_only,
+            .VdjFolder | .PlaylistM3u => !history_only,
+            .MainDb | .DriveDb => false,
+        }
+        if matches_kind {
+            let id = s.report.list_entries[i].id
+            let _ = s.selection.selected_lists.remove(id)
+            let _ = s.selection.deselected_lists.remove(id)
+        }
+    }
+}
+
+priv fn clear_overrides_for_drive(mut s: AppState, letter: u8) {
+    let target = vdj_core.ascii_upper_byte(letter)
+    for i in 0..s.report.songs.len() {
+        if s.report.songs[i].is_offline_drive && vdj_core.ascii_upper_byte(s.report.songs[i].drive_letter) == target {
+            let id = s.report.songs[i].id
+            let _ = s.selection.selected_songs.remove(id)
+            let _ = s.selection.deselected_songs.remove(id)
+        }
+    }
+    for i in 0..s.report.list_entries.len() {
+        if s.report.list_entries[i].is_offline_drive && vdj_core.ascii_upper_byte(s.report.list_entries[i].drive_letter) == target {
+            let id = s.report.list_entries[i].id
+            let _ = s.selection.selected_lists.remove(id)
+            let _ = s.selection.deselected_lists.remove(id)
+        }
+    }
+}
+
+priv fn clear_overrides_for_db(mut s: AppState, db_idx: u64) {
+    for i in 0..s.report.songs.len() {
+        if s.report.songs[i].db_index == db_idx {
+            let id = s.report.songs[i].id
+            let _ = s.selection.selected_songs.remove(id)
+            let _ = s.selection.deselected_songs.remove(id)
+        }
     }
 }
 
@@ -425,6 +499,7 @@ priv fn toggle_retired_drive(mut s: AppState, letter: u8) {
         next.push(target)
     }
     s.options.retired_drives = move next
+    clear_overrides_for_drive(mut s, letter)
     recompute_plan(mut s)
 }
 
@@ -448,6 +523,7 @@ priv fn toggle_excluded_db(mut s: AppState, db_idx: u64) needs { std.sys.Env, st
         s.settings.excluded_dbs = s.options.excluded_dbs.clone()
         let _ = vdj_core.save_settings(s.settings)
     }
+    clear_overrides_for_db(mut s, db_idx)
     recompute_plan(mut s)
 }
 
@@ -488,8 +564,7 @@ priv fn clear_work_error(mut s: AppState, msg: str) {
 
 priv fn finish_audit_report(mut s: AppState, move report: vdj_core.ScanReport, done_msg: str) needs { std.sys.Fs } {
     s.report = move report
-    s.deselected_songs = Set.new<u64>()
-    s.deselected_lists = Set.new<u64>()
+    s.selection = vdj_core.PlanSelection.empty()
     s.page = 0u64
     s.backups = vdj_core.list_backups(vdj_core.backup_root_for(s.report.primary_home))
     recompute_plan(mut s)
@@ -891,14 +966,17 @@ pub fn handle_msg(
         },
         .ToggleCleanMissing => {
             s.options.clean_missing = !s.options.clean_missing
+            clear_song_overrides_by_issue(mut s, .MissingLocal)
             recompute_plan(mut s)
         },
         .ToggleCleanHidden => {
             s.options.clean_hidden_flag = !s.options.clean_hidden_flag
+            clear_song_overrides_by_issue(mut s, .HiddenRemoved)
             recompute_plan(mut s)
         },
         .ToggleCleanLists => {
             s.options.clean_dead_lists = !s.options.clean_dead_lists
+            clear_list_overrides_for_history(mut s, false)
             recompute_plan(mut s)
         },
         .SetHistoryMode(idx) => {
@@ -907,6 +985,7 @@ pub fn handle_msg(
                 2u64 => .SkipHistory,
                 _ => .PruneAll,
             }
+            clear_list_overrides_for_history(mut s, true)
             recompute_plan(mut s)
         },
         .SetNetSearchMode(idx) => {
@@ -915,6 +994,7 @@ pub fn handle_msg(
                 2u64 => .All,
                 _ => .Keep,
             }
+            clear_song_overrides_by_issue(mut s, .NetSearchGhost)
             recompute_plan(mut s)
         },
         .ToggleRetiredDrive(letter) => {
@@ -924,32 +1004,78 @@ pub fn handle_msg(
             toggle_excluded_db(mut s, db_idx)
         },
         .ToggleSongSelect(id) => {
-            toggle_u64(mut s.deselected_songs, id)
-            recompute_plan(mut s)
+            if find_song_index(s, id) is .Some(idx) {
+                if song_is_selected(s, idx) {
+                    let _ = s.selection.selected_songs.remove(id)
+                    let _ = s.selection.deselected_songs.insert(id)
+                } else {
+                    let _ = s.selection.deselected_songs.remove(id)
+                    let _ = s.selection.selected_songs.insert(id)
+                }
+                recompute_plan(mut s)
+            }
         },
         .ToggleListSelect(id) => {
-            toggle_u64(mut s.deselected_lists, id)
-            recompute_plan(mut s)
+            if find_list_index(s, id) is .Some(idx) {
+                if list_is_selected(s, idx) {
+                    let _ = s.selection.selected_lists.remove(id)
+                    let _ = s.selection.deselected_lists.insert(id)
+                } else {
+                    let _ = s.selection.deselected_lists.remove(id)
+                    let _ = s.selection.selected_lists.insert(id)
+                }
+                recompute_plan(mut s)
+            }
         },
         .SelectAllVisible => {
+            if s.work.active { return }
             let vis = collect_visible_rows(s)
             for row in vis {
                 match row {
-                    .SongRow { index } => { let _ = s.deselected_songs.remove(s.report.songs[index].id) },
-                    .ListRow { index } => { let _ = s.deselected_lists.remove(s.report.list_entries[index].id) },
+                    .SongRow { index } => {
+                        let id = s.report.songs[index].id
+                        let _ = s.selection.deselected_songs.remove(id)
+                        let _ = s.selection.selected_songs.insert(id)
+                    },
+                    .ListRow { index } => {
+                        let id = s.report.list_entries[index].id
+                        let _ = s.selection.deselected_lists.remove(id)
+                        let _ = s.selection.selected_lists.insert(id)
+                    },
                 }
             }
             recompute_plan(mut s)
+            if vis.len() == 0u64 {
+                s.status_msg = "No matching items to select in this view."
+            } else {
+                s.status_msg = "Selected all ${vis.len()} item(s) in current view."
+            }
+            s.status_is_error = false
         },
         .DeselectAllVisible => {
+            if s.work.active { return }
             let vis = collect_visible_rows(s)
             for row in vis {
                 match row {
-                    .SongRow { index } => { let _ = s.deselected_songs.insert(s.report.songs[index].id) },
-                    .ListRow { index } => { let _ = s.deselected_lists.insert(s.report.list_entries[index].id) },
+                    .SongRow { index } => {
+                        let id = s.report.songs[index].id
+                        let _ = s.selection.selected_songs.remove(id)
+                        let _ = s.selection.deselected_songs.insert(id)
+                    },
+                    .ListRow { index } => {
+                        let id = s.report.list_entries[index].id
+                        let _ = s.selection.selected_lists.remove(id)
+                        let _ = s.selection.deselected_lists.insert(id)
+                    },
                 }
             }
             recompute_plan(mut s)
+            if vis.len() == 0u64 {
+                s.status_msg = "No matching items to clear in this view."
+            } else {
+                s.status_msg = "Cleared selection for ${vis.len()} item(s) in current view."
+            }
+            s.status_is_error = false
         },
         .PrevPage => {
             if s.page > 0u64 {

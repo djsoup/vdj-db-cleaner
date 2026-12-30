@@ -437,3 +437,21 @@ pub fn empty_clean_plan() -> CleanPlan {
         list_remove: [],
     }
 }
+
+/// Per-item user selection overrides layered over `CleanupOptions` when building a `CleanPlan`.
+pub struct PlanSelection {
+    pub selected_songs: Set<u64>
+    pub selected_lists: Set<u64>
+    pub deselected_songs: Set<u64>
+    pub deselected_lists: Set<u64>
+}
+
+/// Returns empty per-item selection overrides.
+pub fn PlanSelection.empty() -> PlanSelection {
+    PlanSelection {
+        selected_songs: Set.new<u64>(),
+        selected_lists: Set.new<u64>(),
+        deselected_songs: Set.new<u64>(),
+        deselected_lists: Set.new<u64>(),
+    }
+}
