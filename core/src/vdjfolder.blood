@@ -114,7 +114,7 @@ pub fn parse_vdjfolder(
     file_path: str,
     start_id: u64,
 ) -> (Vec<ListEntryRef>, u64) fails { CoreError } {
-    let sc = xml.Scanner.new()
+    let sc = new_xml_scanner_for(raw.len())
     let out: Vec<ListEntryRef> = []
     let next_id = start_id
     let depth: u64 = 0u64

@@ -392,3 +392,35 @@ test "build_plan_with_selection overrides NetSearch, OfflineDrive, History, and 
         assert plan.list_remove[0u64]
     }
 }
+
+test "database.xml rewrite compacts VirtualDJ space-padded gaps when removing all or some songs" {
+    let pad: Vec<u8> = Vec.filled(100_000u64, 32u8)
+    let raw: Vec<u8> = []
+    raw.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<VirtualDJ_Database Version=\"8.5\">")
+    raw.push_bytes(pad.view_of())
+    raw.push_str("<Song FilePath=\"netsearch://td1\" Flag=\"257\">\r\n  <Poi Pos=\"2.5\" Type=\"cue\" Name=\"Drop\" />\r\n</Song>")
+    raw.push_bytes(pad.view_of())
+    raw.push_str("\r\n ")
+    raw.push_str("<Song FilePath=\"C:\\Music\\Keep.mp3\" Flag=\"0\">\r\n  <Poi Pos=\"4.0\" Type=\"cue\" Name=\"Intro\" />\r\n</Song>")
+    raw.push_bytes(pad.view_of())
+    raw.push_str("\r\n</VirtualDJ_Database>\r\n")
+
+    let (songs, _) = vdj_core.parse_database_xml(raw.view_of(), 0u64, r"C:\VDJ\database.xml", 1u64)?
+    assert songs.len() == 2u64
+
+    let actions_all: Vec<vdj_core.SongAction> = [.Remove, .Remove]
+    let out_bytes_all = vdj_core.rewrite_database_xml(raw.view_of(), songs.view_of(), actions_all.view_of(), r"C:\VDJ\database.xml")?
+    let out_all = std.text.from_utf8_slice(out_bytes_all.view_of())?
+    assert out_all.contains("<VirtualDJ_Database Version=\"8.5\">")
+    assert out_all.contains("</VirtualDJ_Database>")
+    assert !out_all.contains("<Song")
+    assert out_all.len() < 128u64
+
+    let actions_one: Vec<vdj_core.SongAction> = [.Remove, .Keep]
+    let out_bytes_one = vdj_core.rewrite_database_xml(raw.view_of(), songs.view_of(), actions_one.view_of(), r"C:\VDJ\database.xml")?
+    let out_one = std.text.from_utf8_slice(out_bytes_one.view_of())?
+    assert out_one.contains("Keep.mp3")
+    assert out_one.contains("<Poi Pos=\"4.0\" Type=\"cue\" Name=\"Intro\" />")
+    assert !out_one.contains("netsearch://td1")
+    assert out_one.len() < 512u64
+}

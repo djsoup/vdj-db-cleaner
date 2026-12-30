@@ -4,9 +4,23 @@ namespace vdj_core
 /// Chunk size fed to `xml.Scanner` so very large databases stay bounded in scanner memory.
 priv const XML_CHUNK_BYTES: u64 = 65_536u64
 
+/// Default minimum single-token limit for `xml.Scanner` (16 MiB).
+priv const MIN_XML_TOKEN_BYTES: u64 = 16_777_216u64
+
+/// Whitespace runs strictly outside `<Song>` elements at or above this length are compacted
+/// (VirtualDJ blanks deleted songs in-place with spaces, leaving multi-megabyte padding).
+priv const COMPACT_WS_RUN_THRESHOLD: u64 = 64u64
+
+/// Creates a streaming `xml.Scanner` sized so VirtualDJ's multi-megabyte space-padded gaps
+/// never trigger `Error.TooLarge` while still enforcing full XML well-formedness.
+pub fn new_xml_scanner_for(raw_len: u64) -> xml.Scanner {
+    let max_tok = if raw_len > MIN_XML_TOKEN_BYTES { raw_len } else { MIN_XML_TOKEN_BYTES }
+    xml.Scanner.with_options(xml.Options { max_token_bytes: max_tok })
+}
+
 /// Validates that `raw` is well-formed XML 1.0 using chunked `xml.Scanner` reads.
 pub fn validate_xml_bytes(raw: [u8], path: str) fails { CoreError } {
-    let sc = xml.Scanner.new()
+    let sc = new_xml_scanner_for(raw.len())
     let pos: u64 = 0u64
     let n = raw.len()
     while pos < n {
@@ -179,7 +193,7 @@ pub fn parse_database_xml(
     db_path: str,
     start_id: u64,
 ) -> (Vec<SongRecord>, u64) fails { CoreError } {
-    let sc = xml.Scanner.new()
+    let sc = new_xml_scanner_for(raw.len())
     let out: Vec<SongRecord> = []
     let next_id = start_id
     let depth: u64 = 0u64
@@ -269,22 +283,107 @@ priv fn append_tombstoned_open_tag(mut out: Vec<u8>, raw: [u8], song: SongRecord
     }
 }
 
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_all_xml_ws(seg: [u8]) -> bool {
+    for i in 0..seg.len() {
+        if !is_xml_ws(seg[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_trailing_xml_ws_end(seg: [u8]) -> u64 {
+    let end = seg.len()
+    while end > 0u64 && is_xml_ws(seg[end - 1u64]) {
+        end -= 1u64
+    }
+    end
+}
+
+/// Copies markup outside `<Song>` elements verbatim while compacting long dead whitespace runs
+/// (`>= COMPACT_WS_RUN_THRESHOLD`) left behind when VirtualDJ blanks deleted songs with spaces.
+priv fn push_outer_segment(mut out: Vec<u8>, seg: [u8]) {
+    let n = seg.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = seg[i]
+        if is_xml_ws(b) {
+            let start = i
+            let has_lf = false
+            let has_crlf = false
+            while i < n && is_xml_ws(seg[i]) {
+                if seg[i] == '\n' {
+                    has_lf = true
+                    if i > start && seg[i - 1u64] == '\r' {
+                        has_crlf = true
+                    }
+                }
+                i += 1u64
+            }
+            if i - start < COMPACT_WS_RUN_THRESHOLD {
+                out.push_bytes(seg[start..i])
+            } else if has_crlf {
+                out.push_str("\r\n")
+            } else if has_lf {
+                out.push_str("\n")
+            }
+        } else if b == '<' {
+            let start = i
+            if i + 3u64 < n && seg[i + 1u64] == '!' && seg[i + 2u64] == '-' && seg[i + 3u64] == '-' {
+                i += 4u64
+                while i < n {
+                    if i + 2u64 < n && seg[i] == '-' && seg[i + 1u64] == '-' && seg[i + 2u64] == '>' {
+                        i += 3u64
+                        break
+                    }
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+                let quote: u8 = 0u8
+                while i < n {
+                    let c = seg[i]
+                    i += 1u64
+                    if quote != 0u8 {
+                        if c == quote {
+                            quote = 0u8
+                        }
+                    } else if c == '"' || c == '\'' {
+                        quote = c
+                    } else if c == '>' {
+                        break
+                    }
+                }
+            }
+            out.push_bytes(seg[start..i])
+        } else {
+            let start = i
+            while i < n && !is_xml_ws(seg[i]) && seg[i] != '<' {
+                i += 1u64
+            }
+            out.push_bytes(seg[start..i])
+        }
+    }
+}
+
 /// Surgically rewrites a `database.xml` buffer according to per-song `actions` (same order/length as `songs`).
-/// Kept `<Song>` blocks (including `<Poi>` cues, loops, beatgrids, and UTF-8 tags) are preserved byte-for-byte.
+/// Kept `<Song>` blocks (including `<Poi>` cues, loops, beatgrids, and UTF-8 tags) are preserved byte-for-byte,
+/// while long dead space-padding runs outside `<Song>` elements are compacted.
 pub fn rewrite_database_xml(
     raw: [u8],
     songs: [SongRecord],
     actions: [SongAction],
     db_path: str,
 ) -> Vec<u8> fails { CoreError } {
-    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let init_cap = if raw.len() > 262_144u64 { 262_144u64 } else { raw.len() }
+    let out: Vec<u8> = Vec.with_capacity(init_cap)
     let cursor: u64 = 0u64
     let count = songs.len()
     for i in 0..count {
-        let act = actions[i]
-        if act is .Keep {
-            continue
-        }
         let b_start = songs[i].block_start
         let b_end = songs[i].block_end
         let o_start = songs[i].open_start
@@ -292,11 +391,20 @@ pub fn rewrite_database_xml(
         if b_start < cursor || b_end > raw.len() {
             continue
         }
-        out.push_bytes(raw[cursor..b_start])
-        match act {
-            .Keep => out.push_bytes(raw[b_start..b_end]),
-            .Remove => (),
+        let gap = raw[cursor..b_start]
+        match actions[i] {
+            .Keep => {
+                push_outer_segment(mut out, gap)
+                out.push_bytes(raw[b_start..b_end])
+            },
+            .Remove => {
+                if !is_all_xml_ws(gap) {
+                    let trimmed_end = trim_trailing_xml_ws_end(gap)
+                    push_outer_segment(mut out, gap[0..trimmed_end])
+                }
+            },
             .Tombstone => {
+                push_outer_segment(mut out, gap)
                 out.push_bytes(raw[b_start..o_start])
                 append_tombstoned_open_tag(mut out, raw, songs[i])
                 out.push_bytes(raw[o_end..b_end])
@@ -305,7 +413,7 @@ pub fn rewrite_database_xml(
         cursor = b_end
     }
     if cursor < raw.len() {
-        out.push_bytes(raw[cursor..raw.len()])
+        push_outer_segment(mut out, raw[cursor..raw.len()])
     }
     // Fail closed if anything produced invalid XML.
     validate_xml_bytes(out.view_of(), db_path)?
