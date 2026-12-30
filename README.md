@@ -29,7 +29,11 @@ Built entirely on your own Windows machine — outputs both a **portable `.zip`*
 - **Byte-exact XML & M3U rewriting**: kept `<Song>` blocks (including `<Poi>` hot cues, loops, beatgrids, colors, play counts, and UTF-8 tags) are copied byte-for-byte verbatim. Every rewritten XML file is re-validated before touching disk.
 - **VirtualDJ process guard**: detects `virtualdj.exe` / `virtualdj8.exe` / `virtualdj_64.exe` and blocks edits while VirtualDJ is open.
 - **Automatic timestamped backups & 1-click Restore**: every clean creates `<primary_vdj_home>\VDJ-DB-Cleaner-Backups\backup-<timestamp>\manifest.json` with original byte-exact files and restores atomically.
-- **Dark-studio native Windows UI**: built with `pkg/ui`, `ui.app`, and `ui.desktop` (Win32 + D3D12 + DirectWrite — zero Electron or WebView bloat).
+- **Scan Databases... popup (Quick Scan + Deep Search)**:
+  - **Quick Scan** *(default on launch & in popup)* automatically checks `%LOCALAPPDATA%\VirtualDJ`, `%USERPROFILE%\Documents\VirtualDJ`, **OneDrive** (`%USERPROFILE%\OneDrive\Documents\VirtualDJ` & `%OneDrive%\Documents\VirtualDJ`), mounted drive roots (`X:\VirtualDJ`), and saved custom folders.
+  - **Deep Search** lets you pick specific mounted drives or folders, scans non-blockingly with a live spinner/counter and **Stop Scan** (keeping everything found so far), skips system/cache/dev/backup directories (while still scanning `AppData`), avoids symlinks, caps depth at 16, and sniffs `<VirtualDJ_Database` XML headers so unrelated `database.xml` files are ignored.
+  - Selected custom folders and excluded databases persist in `%LOCALAPPDATA%\VDJ-DB-Cleaner\settings.json` across launches (with **Reset Saved** to restore defaults).
+- **Dark-studio native Windows UI**: built with `pkg/ui`, `ui.app`, and a local Win32 shell bridge in `app/c/` (Win32 + D3D12 + DirectWrite — zero Electron or WebView bloat).
 
 ---
 

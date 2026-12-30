@@ -1,0 +1,72 @@
+/// Persistent user settings stored in `%LOCALAPPDATA%\VDJ-DB-Cleaner\settings.json`.
+namespace vdj_core
+
+pub const SETTINGS_FOLDER_NAME: str = "VDJ-DB-Cleaner"
+pub const SETTINGS_FILE_NAME: str = "settings.json"
+
+/// Resolves the settings file path (`%LOCALAPPDATA%\VDJ-DB-Cleaner\settings.json`, or
+/// `$HOME/.vdj-db-cleaner/settings.json` on non-Windows).
+pub fn settings_file_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) && local_app != "" {
+        return join_path(join_path(local_app, SETTINGS_FOLDER_NAME), SETTINGS_FILE_NAME)
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home != "" {
+        return join_path(join_path(home, ".vdj-db-cleaner"), SETTINGS_FILE_NAME)
+    }
+    ""
+}
+
+/// Loads `AppSettings` from `path`, returning defaults when missing or unreadable.
+pub fn load_settings_from(path: str) -> AppSettings needs { std.sys.Fs } {
+    if path == "" {
+        return AppSettings.defaults()
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return AppSettings.defaults(),
+        std.Malformed { .. } => return AppSettings.defaults(),
+    }
+    try {
+        std.json.decode<AppSettings>(text)?
+    } catch {
+        std.json.Bad { .. } => AppSettings.defaults(),
+    }
+}
+
+/// Atomically writes `settings` as JSON to `path`, creating parent folders if needed.
+pub fn save_settings_to(path: str, settings: AppSettings) -> bool needs { std.sys.Fs } {
+    if path == "" {
+        return false
+    }
+    let pdir = parent_dir(path)
+    if pdir != "" {
+        try {
+            std.sys.Fs.make_dir_all(pdir)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    let encoded = std.json.encode(settings)
+    try {
+        std.sys.Fs.write_atomic(path, encoded)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Loads `AppSettings` from the default per-user settings path.
+pub fn load_settings() -> AppSettings needs { std.sys.Env, std.sys.Fs } {
+    load_settings_from(settings_file_path())
+}
+
+/// Persists `AppSettings` to the default per-user settings path.
+pub fn save_settings(settings: AppSettings) -> bool needs { std.sys.Env, std.sys.Fs } {
+    save_settings_to(settings_file_path(), settings)
+}
+
+/// Resets saved settings at the default per-user path to empty defaults.
+pub fn clear_settings() -> bool needs { std.sys.Env, std.sys.Fs } {
+    save_settings(AppSettings.defaults())
+}

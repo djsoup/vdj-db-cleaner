@@ -355,3 +355,50 @@ pub fn format_drive_label(letter: u8) -> str {
         "?"
     }
 }
+
+/// Scan scope used by the Scan Databases modal.
+@derive(Copy, Eq, Show)
+pub enum DbScanMode {
+    Quick
+    Deep
+}
+
+/// Metadata preview for a database discovered before running the full track audit.
+@derive(Eq, Show)
+pub struct FoundDatabase {
+    pub path: str
+    pub dir: str
+    pub kind: SourceKind
+    pub drive_letter: u8
+    pub size_bytes: u64
+    pub sibling_list_count: u64
+    pub is_custom: bool
+}
+
+/// Persistent user settings saved to `%LOCALAPPDATA%\VDJ-DB-Cleaner\settings.json`.
+@derive(std.Json, Eq, Show)
+pub struct AppSettings {
+    pub version: u64 = 1u64
+    pub custom_dirs: Vec<str> = []
+    pub excluded_dbs: Vec<str> = []
+}
+
+/// Returns empty default application settings.
+pub fn AppSettings.defaults() -> AppSettings {
+    AppSettings {}
+}
+
+/// Formats a byte count into a compact human-readable label (e.g. `"2.4 MB"`, `"48 KB"`, `"512 B"`).
+pub fn format_byte_size(bytes: u64) -> str {
+    let mb = 1024u64 * 1024u64
+    if bytes >= mb {
+        let whole = bytes / mb
+        let tenth = ((bytes % mb) * 10u64) / mb
+        "$whole.$tenth MB"
+    } else if bytes >= 1024u64 {
+        let kb = bytes / 1024u64
+        "$kb KB"
+    } else {
+        "$bytes B"
+    }
+}

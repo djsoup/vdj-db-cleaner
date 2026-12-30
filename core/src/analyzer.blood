@@ -46,7 +46,31 @@ pub fn run_scan(extra_dirs: [str]) -> ScanReport needs { std.sys.Env, std.sys.Fs
     let mounted_mask = PlatformProbe.mounted_drive_mask()
     let vdj_running = PlatformProbe.is_vdj_running()
     let disc = discover_vdj_files(extra_dirs, mounted_mask)
+    run_scan_from_discovery(move disc, mounted_mask, vdj_running)
+}
 
+/// Runs default Quick Scan (including OneDrive) merged with saved custom folders.
+pub fn run_scan_merged(custom_dirs: [str]) -> ScanReport needs { std.sys.Env, std.sys.Fs, PlatformProbe } {
+    let mounted_mask = PlatformProbe.mounted_drive_mask()
+    let vdj_running = PlatformProbe.is_vdj_running()
+    let disc = discover_merged_vdj_files(custom_dirs, mounted_mask)
+    run_scan_from_discovery(move disc, mounted_mask, vdj_running)
+}
+
+/// Scans only the user-selected database paths plus their sibling list/history folders.
+pub fn run_scan_selected_dbs(db_paths: [str]) -> ScanReport needs { std.sys.Env, std.sys.Fs, PlatformProbe } {
+    let mounted_mask = PlatformProbe.mounted_drive_mask()
+    let vdj_running = PlatformProbe.is_vdj_running()
+    let disc = discover_from_db_paths(db_paths)
+    run_scan_from_discovery(move disc, mounted_mask, vdj_running)
+}
+
+/// Runs the full track/list/history audit against a pre-built `Discovery`.
+pub fn run_scan_from_discovery(
+    move disc: Discovery,
+    mounted_mask: u32,
+    vdj_running: bool,
+) -> ScanReport needs { std.sys.Fs } {
     let report = ScanReport {
         vdj_homes: disc.vdj_homes,
         primary_home: disc.primary_home,

@@ -1,0 +1,227 @@
+/// Incremental database scanner supporting instant Quick Scan and cancellable BFS Deep Search.
+namespace vdj_core
+
+/// Maximum directory recursion depth during Deep Search.
+pub const DEEP_SCAN_MAX_DEPTH: u32 = 16u32
+
+priv struct PendingScanDir {
+    path: str
+    depth: u32
+}
+
+/// Incremental discovery state driven by UI ticks (`step`) or run to completion in tests.
+pub struct DbScanSession {
+    pub mode: DbScanMode
+    priv queue: Vec<PendingScanDir> = []
+    priv queue_head: u64 = 0u64
+    priv seen_dirs: Set<str>
+    priv seen_dbs: Set<str>
+    priv default_db_keys: Set<str>
+    pub found: Vec<FoundDatabase> = []
+    pub dirs_scanned: u64 = 0u64
+    pub files_checked: u64 = 0u64
+    pub current_dir: str = ""
+    pub done: bool = false
+    pub stopped_early: bool = false
+}
+
+priv fn should_skip_deep_dir(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, BACKUP_FOLDER_NAME)
+        || std.text.eq_ignore_ascii_case(name, "Windows")
+        || std.text.eq_ignore_ascii_case(name, "Program Files")
+        || std.text.eq_ignore_ascii_case(name, "Program Files (x86)")
+        || std.text.eq_ignore_ascii_case(name, "ProgramData")
+        || std.text.eq_ignore_ascii_case(name, "$Recycle.Bin")
+        || std.text.eq_ignore_ascii_case(name, "System Volume Information")
+        || std.text.eq_ignore_ascii_case(name, "PerfLogs")
+        || std.text.eq_ignore_ascii_case(name, "Recovery")
+        || std.text.eq_ignore_ascii_case(name, "MSOCache")
+        || std.text.eq_ignore_ascii_case(name, "Config.Msi")
+        || std.text.eq_ignore_ascii_case(name, "WindowsApps")
+        || std.text.eq_ignore_ascii_case(name, "Temp")
+        || std.text.eq_ignore_ascii_case(name, "Tmp")
+        || std.text.eq_ignore_ascii_case(name, "Cache")
+        || std.text.eq_ignore_ascii_case(name, "Caches")
+        || std.text.eq_ignore_ascii_case(name, ".git")
+        || std.text.eq_ignore_ascii_case(name, "node_modules")
+        || std.text.eq_ignore_ascii_case(name, "target")
+        || std.text.eq_ignore_ascii_case(name, "__pycache__")
+        || std.text.eq_ignore_ascii_case(name, ".venv")
+        || std.text.eq_ignore_ascii_case(name, "venv")
+}
+
+priv fn default_db_key_set(mounted_mask: u32) -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+    let base = discover_vdj_files([], mounted_mask)
+    let keys = Set.new<str>()
+    for i in 0..base.db_files.len() {
+        let _ = keys.insert(canonical_key(base.db_files[i].path))
+    }
+    keys
+}
+
+priv fn enqueue_root(mut queue: Vec<PendingScanDir>, mut seen_dirs: Set<str>, path: str) {
+    let t = path.trim()
+    if t == "" { return }
+    let key = canonical_key(t)
+    if seen_dirs.insert(move key) {
+        queue.push(PendingScanDir { path: move t, depth: 0u32 })
+    }
+}
+
+/// Runs Quick Scan (standard VirtualDJ paths + OneDrive + mounted drive roots + saved custom dirs).
+pub fn DbScanSession.start_quick(
+    saved_custom_dirs: [str],
+    mounted_mask: u32,
+) -> DbScanSession needs { std.sys.Env, std.sys.Fs } {
+    let default_db_keys = default_db_key_set(mounted_mask)
+    let disc = discover_merged_vdj_files(saved_custom_dirs, mounted_mask)
+    let seen_dbs = Set.new<str>()
+    let found: Vec<FoundDatabase> = []
+
+    for i in 0..disc.db_files.len() {
+        let path = disc.db_files[i].path.clone()
+        let key = canonical_key(path)
+        if seen_dbs.contains_str(key) { continue }
+        let is_custom = !default_db_keys.contains_str(key)
+        let _ = seen_dbs.insert(move key)
+        let dir = parent_dir(path)
+        let sibling_list_count = count_sibling_list_files(dir)
+        found.push(FoundDatabase {
+            path: move path,
+            dir: move dir,
+            kind: disc.db_files[i].kind,
+            drive_letter: disc.db_files[i].drive_letter,
+            size_bytes: disc.db_files[i].size_bytes,
+            sibling_list_count,
+            is_custom,
+        })
+    }
+
+    DbScanSession {
+        mode: .Quick,
+        seen_dirs: Set.new<str>(),
+        seen_dbs,
+        default_db_keys,
+        found,
+        dirs_scanned: disc.vdj_homes.len(),
+        done: true,
+    }
+}
+
+/// Initializes a BFS Deep Search session across selected drive letters and custom root folders.
+pub fn DbScanSession.start_deep(
+    drive_letters: [u8],
+    extra_roots: [str],
+    mounted_mask: u32,
+) -> DbScanSession needs { std.sys.Env, std.sys.Fs } {
+    let default_db_keys = default_db_key_set(mounted_mask)
+    let queue: Vec<PendingScanDir> = []
+    let seen_dirs = Set.new<str>()
+
+    for letter in drive_letters {
+        let u = ascii_upper_byte(letter)
+        if u >= 'A' && u <= 'Z' && u < 128u8 {
+            let root: str = ""
+            root.push_byte(u)
+            root.push(":\\")
+            enqueue_root(mut queue, mut seen_dirs, root)
+        }
+    }
+    for r in extra_roots {
+        enqueue_root(mut queue, mut seen_dirs, r)
+    }
+
+    let done = queue.len() == 0u64
+    DbScanSession {
+        mode: .Deep,
+        queue,
+        seen_dirs,
+        seen_dbs: Set.new<str>(),
+        default_db_keys,
+        done,
+    }
+}
+
+/// Advances Deep Search by up to `max_dirs` directories, returning `true` once complete.
+pub fn DbScanSession.step(mut s: DbScanSession, max_dirs: u64) -> bool needs { std.sys.Fs } {
+    if s.done {
+        return true
+    }
+    let processed: u64 = 0u64
+    while processed < max_dirs && s.queue_head < s.queue.len() {
+        let idx = s.queue_head
+        s.queue_head += 1u64
+        processed += 1u64
+
+        let dir_path = s.queue[idx].path.clone()
+        let depth = s.queue[idx].depth
+        s.current_dir = dir_path.clone()
+        s.dirs_scanned += 1u64
+
+        let entries = try {
+            std.sys.Fs.list(dir_path)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+
+        for entry in entries {
+            match entry.kind {
+                .Dir => {
+                    if depth < DEEP_SCAN_MAX_DEPTH && !should_skip_deep_dir(entry.name) {
+                        let child = join_path(dir_path, entry.name)
+                        let key = canonical_key(child)
+                        if s.seen_dirs.insert(move key) {
+                            s.queue.push(PendingScanDir { path: move child, depth: depth + 1u32 })
+                        }
+                    }
+                },
+                .File => {
+                    s.files_checked += 1u64
+                    if is_vdj_db_filename(entry.name) {
+                        let full = join_path(dir_path, entry.name)
+                        let key = canonical_key(full)
+                        if !s.seen_dbs.contains_str(key) && is_vdj_database_file(full) {
+                            let is_custom = !s.default_db_keys.contains_str(key)
+                            let _ = s.seen_dbs.insert(move key)
+                            let drv = drive_letter_of(full) ?? 0u8
+                            let size_bytes = safe_file_size(full)
+                            let sibling_list_count = count_sibling_list_files(dir_path)
+                            let kind: SourceKind = if is_custom { .DriveDb } else { .MainDb }
+                            s.found.push(FoundDatabase {
+                                path: move full,
+                                dir: dir_path.clone(),
+                                kind,
+                                drive_letter: drv,
+                                size_bytes,
+                                sibling_list_count,
+                                is_custom,
+                            })
+                        }
+                    }
+                },
+                .Symlink | .Other => (),
+            }
+        }
+    }
+
+    if s.queue_head >= s.queue.len() {
+        s.done = true
+        s.current_dir = ""
+        s.queue = []
+        s.queue_head = 0u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Halts further directory traversal while preserving every database discovered so far.
+pub fn DbScanSession.stop(mut s: DbScanSession) {
+    if !s.done {
+        s.stopped_early = true
+        s.done = true
+    }
+    s.current_dir = ""
+    s.queue = []
+    s.queue_head = 0u64
+}

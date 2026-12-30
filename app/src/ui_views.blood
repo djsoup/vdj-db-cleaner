@@ -12,6 +12,7 @@ priv const TAB_LABELS: [str; 6] = [
 
 priv const HISTORY_LABELS: [str; 3] = ["Prune", "Tombstone", "Skip"]
 priv const NETSEARCH_LABELS: [str; 3] = ["Keep", "Hidden", "All"]
+priv const SCAN_MODE_LABELS: [str; 2] = ["Quick Scan", "Deep Search"]
 
 priv fn display_song_title(s: vdj_core.SongRecord) -> str {
     if s.author != "" && s.title != "" {
@@ -138,7 +139,7 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
         } else {
             ui.kit.badge(mut v, "vdj_state", "VirtualDJ Closed", .Ok, .Dark)
         }
-        ui.kit.button(mut v, "add_folder", "Add Folder...", btn_sec, .Dark, .AddFolder)
+        ui.kit.button(mut v, "scan_dbs", "Scan Databases...", btn_sec, .Dark, .OpenScanModal)
         ui.kit.button(mut v, "rescan", "Rescan", btn_sec, .Dark, .Rescan)
         ui.kit.button(mut v, "backups", backup_label, btn_sec, .Dark, .OpenBackups)
         ui.kit.button(mut v, "export", "Export Report...", btn_sec, .Dark, .ExportReport)
@@ -180,7 +181,7 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
         ui.kit.card_toned(mut v, "dbs_card", .Default, .Dark) { mut v =>
             v.text("dbs_hdr", "Detected Databases (${s.report.db_files.len()})", sec_st)
             if s.report.db_files.len() == 0u64 {
-                v.text("no_dbs", "None found. Click Add Folder... to pick a VirtualDJ directory.", muted_st)
+                v.text("no_dbs", "None found. Click Scan Databases... to search.", muted_st)
             }
             for i in 0..s.report.db_files.len() {
                 let included = !vdj_core.is_db_excluded(s.options, s.report.db_files[i].path)
@@ -471,6 +472,246 @@ priv fn draw_footer(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
     }
 }
 
+priv struct WideModalSpec {
+    key: str
+    title: str
+    max_w: f32
+    open: bool
+}
+
+priv fn draw_wide_modal(
+    mut v: ui.View<Msg>,
+    spec: WideModalSpec,
+    t: ui.Theme,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if !spec.open { return }
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0).with_alpha(0.56))
+    })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets.zero()
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    v.stack(spec.key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+                v.col("panel", ui.Box { style: panel_st, w: .Fill, max_w: spec.max_w, h: .Hug, gap: 14.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, move on_close)
+                    v.text("title", spec.title, title_st)
+                    body(mut v)
+                }
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn draw_scan_modal(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.text) })
+    let sub_hdr_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let warn_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(0xf59e0bu32, 1.0)) })
+    let item_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let on_close: Msg = if s.scan_modal.stage is .Scanning { .StopDbScan } else { .CloseModal }
+    let spec = WideModalSpec {
+        key: "scan_dbs_modal",
+        title: "Scan for VirtualDJ Databases",
+        max_w: 620.0,
+        open: s.modal is .ScanDatabases,
+    }
+
+    draw_wide_modal(mut v, spec, t, move on_close) { mut v =>
+        match s.scan_modal.stage {
+            .Configure => {
+                v.row("mode_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("mode_lbl", "Scan mode", sub_hdr_st)
+                    ui.kit.segments(mut v, "scan_mode", SCAN_MODE_LABELS, scan_mode_index(s.scan_modal.mode), 260.0, .Dark) { idx =>
+                        .SetScanModalMode(idx)
+                    }
+                }
+                ui.kit.divider_h(mut v, "scan_div1", .Dark)
+                match s.scan_modal.mode {
+                    .Quick => {
+                        v.col("quick_info", ui.Box { w: .Fill, gap: 6.0, style: item_st }) { mut v =>
+                            v.text("q_title", "Fast automatic scan", sub_hdr_st)
+                            v.text("q_desc", "Checks %LOCALAPPDATA%\\VirtualDJ, %USERPROFILE%\\Documents\\VirtualDJ, OneDrive Documents\\VirtualDJ, mounted drive roots (X:\\VirtualDJ), and any saved custom folders.", muted_st)
+                        }
+                    },
+                    .Deep => {
+                        v.col("deep_cfg", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                            v.text("drv_lbl", "Select mounted drives to search (none selected by default):", sub_hdr_st)
+                            if s.scan_modal.mounted_drives.len() == 0u64 {
+                                v.text("no_drv", "No reachable mounted drives detected.", muted_st)
+                            } else {
+                                v.scroll("drv_scroll", ui.Box { w: .Fill, max_h: 132.0, gap: 4.0, style: item_st }) { mut v =>
+                                    for i in 0..s.scan_modal.mounted_drives.len() {
+                                        let letter = s.scan_modal.mounted_drives[i]
+                                        let checked = is_scan_drive_selected(s.scan_modal, letter)
+                                        let lbl = "${vdj_core.format_drive_label(letter)}\\"
+                                        v.row_ix(i, ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                            ui.kit.checkbox(
+                                                mut v,
+                                                "drv",
+                                                lbl,
+                                                if checked { .Checked } else { .Unchecked },
+                                                .ToggleScanDrive(letter),
+                                                .Dark,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            v.row("roots_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                v.text("roots_lbl", "Specific folders (${s.scan_modal.custom_search_roots.len()})", sub_hdr_st)
+                                v.space()
+                                ui.kit.button(mut v, "pick_root", "Pick Folder...", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .PickScanFolder)
+                            }
+                            if s.scan_modal.custom_search_roots.len() > 0u64 {
+                                v.scroll("roots_scroll", ui.Box { w: .Fill, max_h: 100.0, gap: 4.0 }) { mut v =>
+                                    for i in 0..s.scan_modal.custom_search_roots.len() {
+                                        v.row_ix(i, ui.Box { w: .Fill, align: .Center, gap: 8.0, style: item_st }) { mut v =>
+                                            v.text("rpath", s.scan_modal.custom_search_roots[i], muted_st)
+                                            v.space()
+                                            ui.kit.button(mut v, "rm", "Remove", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .RemoveScanFolder(i))
+                                        }
+                                    }
+                                }
+                            }
+                            v.text("deep_hint", "Verifies <VirtualDJ_Database XML headers, caps depth at 16, avoids symlinks, and skips Windows/system/cache/dev/backup folders (AppData is still scanned).", muted_st)
+                        }
+                    },
+                }
+                let start_disabled = (s.scan_modal.mode is .Deep)
+                    && s.scan_modal.selected_drives.len() == 0u64
+                    && s.scan_modal.custom_search_roots.len() == 0u64
+                v.row("cfg_acts", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "reset_saved", "Reset Saved", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ResetSavedSettings)
+                    v.space()
+                    ui.kit.button(mut v, "cfg_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .CloseModal)
+                    ui.kit.button(mut v, "start_scan", "Start Scan", ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: start_disabled }, .Dark, .StartDbScan)
+                }
+            },
+            .Scanning => {
+                v.row("spin_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    ui.kit.spinner(mut v, "scan_spin", 16.0, t.accent)
+                    v.text("scan_lbl", "Scanning for VirtualDJ databases...", body_st)
+                }
+                v.text("scan_counts", "Folders scanned: ${s.scan_modal.dirs_scanned}   |   Files checked: ${s.scan_modal.files_checked}   |   Found: ${s.scan_modal.found_dbs.len()}", muted_st)
+                let cur_dir_txt = if s.scan_modal.current_dir == "" { "Starting traversal..." } else { s.scan_modal.current_dir }
+                v.col("cur_dir_box", ui.Box { w: .Fill, gap: 2.0, style: item_st }) { mut v =>
+                    v.text("cur_dir_hdr", "Current folder", muted_st)
+                    v.text("cur_dir_val", cur_dir_txt, body_st)
+                }
+                if s.scan_modal.found_dbs.len() > 0u64 {
+                    v.text("prev_hdr", "Discovered so far", sub_hdr_st)
+                    v.scroll("prev_scroll", ui.Box { w: .Fill, max_h: 160.0, gap: 4.0 }) { mut v =>
+                        for i in 0..s.scan_modal.found_dbs.len() {
+                            let is_custom = s.scan_modal.found_dbs[i].is_custom
+                            let is_main = s.scan_modal.found_dbs[i].kind is .MainDb
+                            let badge_lbl = if is_custom { "Custom" } else if is_main { "Main DB" } else { "Drive DB" }
+                            let badge_tone: ui.kit.BadgeTone = if is_custom { .Accent } else if is_main { .Ok } else { .Link }
+                            v.row_ix(i, ui.Box { w: .Fill, align: .Center, gap: 8.0, style: item_st }) { mut v =>
+                                ui.kit.badge(mut v, "kind", badge_lbl, badge_tone, .Dark)
+                                v.text("p", s.scan_modal.found_dbs[i].path, muted_st)
+                            }
+                        }
+                    }
+                }
+                v.row("scan_acts", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("stop_hint", "Stop Scan or Escape keeps every database found so far.", muted_st)
+                    v.space()
+                    ui.kit.button(mut v, "stop_scan", "Stop Scan", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .StopDbScan)
+                }
+            },
+            .Results => {
+                if s.scan_modal.stopped_early {
+                    v.text("stopped_warn", "Stopped early — showing ${s.scan_modal.found_dbs.len()} database(s) found so far.", warn_st)
+                }
+                let sel_count = selected_found_db_count(s.scan_modal)
+                v.row("res_toolbar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("res_summary", "${s.scan_modal.found_dbs.len()} database(s) found  (${s.scan_modal.dirs_scanned} folder(s) checked)", muted_st)
+                    v.space()
+                    ui.kit.button(mut v, "res_all", "Select All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .SelectAllFoundDbs)
+                    ui.kit.button(mut v, "res_none", "Select None", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .SelectNoneFoundDbs)
+                }
+                if s.scan_modal.found_dbs.len() == 0u64 {
+                    v.col("no_res", ui.Box { w: .Fill, gap: 4.0, style: item_st }) { mut v =>
+                        v.text("nr1", "No verified VirtualDJ databases were found.", body_st)
+                        v.text("nr2", "Click Scan Again to pick another drive or folder.", muted_st)
+                    }
+                } else {
+                    v.scroll("res_scroll", ui.Box { w: .Fill, max_h: 280.0, gap: 6.0 }) { mut v =>
+                        for i in 0..s.scan_modal.found_dbs.len() {
+                            let key = vdj_core.canonical_key(s.scan_modal.found_dbs[i].path)
+                            let checked = s.scan_modal.selected_db_keys.contains_str(key)
+                            let is_custom = s.scan_modal.found_dbs[i].is_custom
+                            let is_main = s.scan_modal.found_dbs[i].kind is .MainDb
+                            let badge_lbl = if is_custom { "Custom" } else if is_main { "Main DB" } else { "Drive DB" }
+                            let badge_tone: ui.kit.BadgeTone = if is_custom { .Accent } else if is_main { .Ok } else { .Link }
+                            let sz_txt = vdj_core.format_byte_size(s.scan_modal.found_dbs[i].size_bytes)
+                            let list_cnt = s.scan_modal.found_dbs[i].sibling_list_count
+                            v.row_ix(i, ui.Box { w: .Fill, align: .Center, gap: 10.0, style: item_st }) { mut v =>
+                                v.col("cb", ui.Box { w: .Fixed { pt: 26.0 }, h: .Hug }) { mut v =>
+                                    ui.kit.checkbox(
+                                        mut v,
+                                        "pick",
+                                        "",
+                                        if checked { .Checked } else { .Unchecked },
+                                        .ToggleFoundDb(i),
+                                        .Dark,
+                                    )
+                                }
+                                v.col("meta", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                                    v.row("top", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                        ui.kit.badge(mut v, "kind", badge_lbl, badge_tone, .Dark)
+                                        v.text("sz", sz_txt, muted_st)
+                                        v.text("lists", "$list_cnt list/history", muted_st)
+                                    }
+                                    v.text("path", s.scan_modal.found_dbs[i].path, body_st)
+                                }
+                            }
+                        }
+                    }
+                }
+                v.row("res_acts", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "scan_again", "Scan Again", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .BackToScanConfig)
+                    v.space()
+                    ui.kit.button(mut v, "res_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .CloseModal)
+                    ui.kit.button(mut v, "load_sel", "Load Selected ($sel_count)", ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: sel_count == 0u64 }, .Dark, .ApplyScannedDbs)
+                }
+            },
+        }
+    }
+}
+
 priv fn draw_modals(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
     let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.text) })
     let muted_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
@@ -529,7 +770,7 @@ priv fn draw_modals(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
 
     let restore_idx: u64 = match s.modal {
         .ConfirmRestore { idx } => idx,
-        .None | .ConfirmClean | .Backups => 0u64,
+        .None | .ConfirmClean | .Backups | .ScanDatabases => 0u64,
     }
     ui.kit.dialog(mut v, "confirm_restore", s.modal is .ConfirmRestore { .. }, "Restore Backup?", .Dark, .OpenBackups) { mut v =>
         if restore_idx < s.backups.len() {
@@ -541,6 +782,8 @@ priv fn draw_modals(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
             ui.kit.button(mut v, "rconfirm", "Restore Now", ui.kit.ButtonStyle { kind: .Danger, size: .Md }, .Dark, .ConfirmRestoreBackup(restore_idx))
         }
     }
+
+    draw_scan_modal(s, mut v, t)
 }
 
 /// Top-level `draw` callback passed to `ui.app.run`.

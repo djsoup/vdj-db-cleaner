@@ -1,4 +1,4 @@
-/// Headless UI and CLI tests using `ui.Window.headless`, `MemFs`, `Clock.Fixed`, `PlatformProbe.Mock`, and `ui.desktop.Host.Memory`.
+/// Headless UI and CLI tests using `ui.Window.headless`, `MemFs`, `Clock.Fixed`, `PlatformProbe.Mock`, and `MockDesktopBridge`.
 namespace vdj_cleaner.tests
 
 priv fn put_text(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -92,5 +92,69 @@ test "headless UI renders, switches tabs and history mode, confirms clean, and r
         ui.dispatch_with(mut scene, mut state, .ConfirmRestoreBackup(0u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
         assert state.report.missing_count == 1u64
         assert std.sys.Fs.read_text("/vdj/database.xml")? == db
+    }
+}
+
+test "scan databases modal runs deep scan steps, stops early keeping findings, and loads selected DBs" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false),
+        vdj_cleaner.MockDesktopBridge,
+    } {
+        put_text("/music/keep.mp3", "ok")?
+        let db = "<VirtualDJ_Database><Song FilePath=\"/music/keep.mp3\" Flag=\"0\" /><Song FilePath=\"/music/deep_gone.mp3\" Flag=\"16\" /></VirtualDJ_Database>"
+        let hist = "#EXTM3U\n/music/deep_gone.mp3\n"
+        put_text("/scan_root/MyVDJ/database.xml", db)?
+        put_text("/scan_root/MyVDJ/History/2026-01-01.m3u", hist)?
+        for i in 0..20u64 {
+            put_text("/scan_root/d$i/sub/x.txt", "x")?
+        }
+
+        let init_dirs: Vec<str> = ["/empty_vdj"]
+        let state = vdj_cleaner.init_app_state(move init_dirs)
+        let scene = ui.Scene.open<vdj_cleaner.Msg>(256u64, 1180.0, 780.0)
+        scene.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+
+        // Stage 1: Configure (Quick default -> switch to Deep)
+        ui.dispatch_with(mut scene, mut state, .OpenScanModal, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.modal is .ScanDatabases
+        assert state.scan_modal.stage is .Configure
+        assert state.scan_modal.mode is .Quick
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        ui.dispatch_with(mut scene, mut state, .SetScanModalMode(1u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.scan_modal.mode is .Deep
+        state.scan_modal.custom_search_roots.push("/scan_root")
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        // Stage 2: Start incremental Deep Search, step once (30 dirs), render live spinner/preview, then Stop early.
+        ui.dispatch_with(mut scene, mut state, .StartDbScan, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.scan_modal.stage is .Scanning
+        let tok = state.scan_modal.scan_token
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        ui.dispatch_with(mut scene, mut state, .StepDbScan(tok), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.scan_modal.stage is .Scanning
+        assert state.scan_modal.found_dbs.len() == 1u64
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        // Stage 3: StopDbScan keeps discovered DB and transitions to Results with stopped_early flag.
+        ui.dispatch_with(mut scene, mut state, .StopDbScan, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.scan_modal.stage is .Results
+        assert state.scan_modal.stopped_early
+        assert state.scan_modal.found_dbs.len() == 1u64
+        assert vdj_cleaner.selected_found_db_count(state.scan_modal) == 1u64
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        // Load Selected replaces the active scan set and picks up sibling History/.
+        ui.dispatch_with(mut scene, mut state, .ApplyScannedDbs, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        assert state.modal is .None
+        assert state.report.db_files.len() == 1u64
+        assert state.report.db_files[0u64].path == "/scan_root/MyVDJ/database.xml"
+        assert state.report.missing_count == 1u64
+        assert state.report.dead_history_count == 1u64
     }
 }

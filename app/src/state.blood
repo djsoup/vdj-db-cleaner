@@ -15,6 +15,14 @@ pub enum ActiveTab {
     OfflineDrives
 }
 
+/// Active stage inside the Scan Databases popup modal.
+@derive(Copy, Eq, Show)
+pub enum ScanModalStage {
+    Configure
+    Scanning
+    Results
+}
+
 /// Active modal dialog overlay.
 @derive(Copy, Eq, Show)
 pub enum ModalKind {
@@ -22,13 +30,27 @@ pub enum ModalKind {
     ConfirmClean
     Backups
     ConfirmRestore { idx: u64 }
+    ScanDatabases
 }
 
 /// Messages dispatched by UI controls.
 @derive(Eq)
 pub enum Msg {
     Rescan
-    AddFolder
+    OpenScanModal
+    SetScanModalMode(u64)
+    ToggleScanDrive(u8)
+    PickScanFolder
+    RemoveScanFolder(u64)
+    StartDbScan
+    StepDbScan(u64)
+    StopDbScan
+    BackToScanConfig
+    ToggleFoundDb(u64)
+    SelectAllFoundDbs
+    SelectNoneFoundDbs
+    ApplyScannedDbs
+    ResetSavedSettings
     CheckVdjStatus
     SelectTab(u64)
     SearchChanged(str)
@@ -56,6 +78,23 @@ pub enum Msg {
     CloseModal
 }
 
+/// State owned by the 3-stage Scan Databases modal overlay.
+pub struct ScanModalState {
+    pub stage: ScanModalStage
+    pub mode: vdj_core.DbScanMode
+    pub mounted_drives: Vec<u8>
+    pub selected_drives: Vec<u8>
+    pub custom_search_roots: Vec<str>
+    pub session: Option<vdj_core.DbScanSession>
+    pub found_dbs: Vec<vdj_core.FoundDatabase>
+    pub selected_db_keys: Set<str>
+    pub dirs_scanned: u64
+    pub files_checked: u64
+    pub current_dir: str
+    pub stopped_early: bool
+    pub scan_token: u64
+}
+
 /// Flattened reference to a visible issue row inside the current tab/search view.
 @derive(Copy, Eq)
 pub enum RowRef {
@@ -66,6 +105,8 @@ pub enum RowRef {
 /// Root UI model owned by `ui.app.run`.
 pub struct AppState {
     pub extra_dirs: Vec<str>
+    pub settings: vdj_core.AppSettings
+    pub scan_modal: ScanModalState
     pub report: vdj_core.ScanReport
     pub options: vdj_core.CleanupOptions
     pub deselected_songs: Set<u64>
@@ -122,6 +163,98 @@ pub fn netsearch_mode_index(mode: vdj_core.NetSearchMode) -> u64 {
     }
 }
 
+/// Converts a `DbScanMode` to its segmented-control index.
+pub fn scan_mode_index(mode: vdj_core.DbScanMode) -> u64 {
+    match mode {
+        .Quick => 0u64,
+        .Deep => 1u64,
+    }
+}
+
+/// Constructs an idle `ScanModalState`.
+pub fn empty_scan_modal_state() -> ScanModalState {
+    ScanModalState {
+        stage: .Configure,
+        mode: .Quick,
+        mounted_drives: [],
+        selected_drives: [],
+        custom_search_roots: [],
+        session: .None,
+        found_dbs: [],
+        selected_db_keys: Set.new<str>(),
+        dirs_scanned: 0u64,
+        files_checked: 0u64,
+        current_dir: "",
+        stopped_early: false,
+        scan_token: 0u64,
+    }
+}
+
+/// Counts how many discovered databases in the Scan Databases modal are currently checked.
+pub fn selected_found_db_count(m: ScanModalState) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..m.found_dbs.len() {
+        let key = vdj_core.canonical_key(m.found_dbs[i].path)
+        if m.selected_db_keys.contains_str(key) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// True when `letter` is selected for Deep Search inside `m`.
+pub fn is_scan_drive_selected(m: ScanModalState, letter: u8) -> bool {
+    let target = vdj_core.ascii_upper_byte(letter)
+    for d in m.selected_drives {
+        if d == target { return true }
+    }
+    false
+}
+
+priv fn mounted_drive_letters(mask: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..26u32 {
+        if (mask & (1u32 << i)) != 0u32 {
+            let letter: u8 = 'A' + i.to_u8()
+            if letter < 128u8 {
+                out.push(letter)
+            }
+        }
+    }
+    out
+}
+
+priv fn clone_found_dbs(items: [vdj_core.FoundDatabase]) -> Vec<vdj_core.FoundDatabase> {
+    let out: Vec<vdj_core.FoundDatabase> = []
+    for i in 0..items.len() {
+        out.push(vdj_core.FoundDatabase {
+            path: items[i].path.clone(),
+            dir: items[i].dir.clone(),
+            kind: items[i].kind,
+            drive_letter: items[i].drive_letter,
+            size_bytes: items[i].size_bytes,
+            sibling_list_count: items[i].sibling_list_count,
+            is_custom: items[i].is_custom,
+        })
+    }
+    out
+}
+
+priv fn preselect_found_dbs(mut m: ScanModalState, excluded_dbs: [str]) {
+    let excluded_keys = Set.new<str>()
+    for p in excluded_dbs {
+        let _ = excluded_keys.insert(vdj_core.canonical_key(p))
+    }
+    let next = Set.new<str>()
+    for i in 0..m.found_dbs.len() {
+        let key = vdj_core.canonical_key(m.found_dbs[i].path)
+        if !excluded_keys.contains_str(key) {
+            let _ = next.insert(move key)
+        }
+    }
+    m.selected_db_keys = move next
+}
+
 /// Rebuilds `state.plan` from current scan report, options, and deselections.
 pub fn recompute_plan(mut s: AppState) {
     s.plan = vdj_core.build_plan(s.report, s.options, s.deselected_songs, s.deselected_lists)
@@ -129,8 +262,21 @@ pub fn recompute_plan(mut s: AppState) {
 
 /// Initializes `AppState` by scanning discovered VirtualDJ directories and existing backups.
 pub fn init_app_state(move extra_dirs: Vec<str>) -> AppState needs { std.sys.Env, std.sys.Fs, vdj_core.PlatformProbe } {
-    let report = vdj_core.run_scan(extra_dirs.view_of())
+    let has_override = extra_dirs.len() > 0u64
+    let settings = if has_override {
+        vdj_core.AppSettings.defaults()
+    } else {
+        vdj_core.load_settings()
+    }
+    let report = if has_override {
+        vdj_core.run_scan(extra_dirs.view_of())
+    } else {
+        vdj_core.run_scan_merged(settings.custom_dirs.view_of())
+    }
     let options = vdj_core.CleanupOptions.defaults()
+    if !has_override {
+        options.excluded_dbs = settings.excluded_dbs.clone()
+    }
     let deselected_songs = Set.new<u64>()
     let deselected_lists = Set.new<u64>()
     let plan = vdj_core.build_plan(report, options, deselected_songs, deselected_lists)
@@ -138,13 +284,15 @@ pub fn init_app_state(move extra_dirs: Vec<str>) -> AppState needs { std.sys.Env
     let status_msg = if report.vdj_running {
         "VirtualDJ is currently running — close it before cleaning."
     } else if report.db_files.len() == 0u64 {
-        "No VirtualDJ database found automatically — click Add Folder to pick one."
+        "No VirtualDJ database found automatically — click Scan Databases... to search."
     } else {
         "Scanned ${report.total_songs} songs across ${report.db_files.len()} database(s)."
     }
     let status_is_error = report.vdj_running
     AppState {
         extra_dirs: move extra_dirs,
+        settings,
+        scan_modal: empty_scan_modal_state(),
         report,
         options,
         deselected_songs,
@@ -232,7 +380,7 @@ priv fn toggle_retired_drive(mut s: AppState, letter: u8) {
     recompute_plan(mut s)
 }
 
-priv fn toggle_excluded_db(mut s: AppState, db_idx: u64) {
+priv fn toggle_excluded_db(mut s: AppState, db_idx: u64) needs { std.sys.Env, std.sys.Fs } {
     if db_idx >= s.report.db_files.len() { return }
     let path = s.report.db_files[db_idx].path.clone()
     let next: Vec<str> = []
@@ -248,11 +396,36 @@ priv fn toggle_excluded_db(mut s: AppState, db_idx: u64) {
         next.push(move path)
     }
     s.options.excluded_dbs = move next
+    if s.extra_dirs.len() == 0u64 {
+        s.settings.excluded_dbs = s.options.excluded_dbs.clone()
+        let _ = vdj_core.save_settings(s.settings)
+    }
     recompute_plan(mut s)
 }
 
+priv fn toggle_u8_list(mut list: Vec<u8>, letter: u8) {
+    let target = vdj_core.ascii_upper_byte(letter)
+    let next: Vec<u8> = []
+    let removed = false
+    for d in list {
+        if d == target {
+            removed = true
+        } else {
+            next.push(d)
+        }
+    }
+    if !removed {
+        next.push(target)
+    }
+    list = move next
+}
+
 priv fn rescan_into(mut s: AppState, msg: str) needs { std.sys.Env, std.sys.Fs, vdj_core.PlatformProbe } {
-    s.report = vdj_core.run_scan(s.extra_dirs.view_of())
+    s.report = if s.extra_dirs.len() > 0u64 {
+        vdj_core.run_scan(s.extra_dirs.view_of())
+    } else {
+        vdj_core.run_scan_merged(s.settings.custom_dirs.view_of())
+    }
     s.deselected_songs = Set.new<u64>()
     s.deselected_lists = Set.new<u64>()
     s.page = 0u64
@@ -267,21 +440,234 @@ priv fn rescan_into(mut s: AppState, msg: str) needs { std.sys.Env, std.sys.Fs, 
     }
 }
 
+priv fn apply_selected_scan_dbs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, vdj_core.PlatformProbe } {
+    let checked_paths: Vec<str> = []
+    let new_custom_dirs: Vec<str> = []
+    let seen_custom = Set.new<str>()
+    let new_excluded_dbs: Vec<str> = []
+    let seen_excluded = Set.new<str>()
+    let found_default_keys = Set.new<str>()
+
+    for i in 0..s.scan_modal.found_dbs.len() {
+        let path = s.scan_modal.found_dbs[i].path.clone()
+        let key = vdj_core.canonical_key(path)
+        let is_custom = s.scan_modal.found_dbs[i].is_custom
+        if !is_custom {
+            let _ = found_default_keys.insert(key.clone())
+        }
+        if s.scan_modal.selected_db_keys.contains_str(key) {
+            checked_paths.push(move path)
+            if is_custom {
+                let dir = s.scan_modal.found_dbs[i].dir.clone()
+                let dkey = vdj_core.canonical_key(dir)
+                if seen_custom.insert(move dkey) {
+                    new_custom_dirs.push(move dir)
+                }
+            }
+        } else if !is_custom {
+            if seen_excluded.insert(move key) {
+                new_excluded_dbs.push(move path)
+            }
+        }
+    }
+    if checked_paths.len() == 0u64 {
+        return
+    }
+    for prev_ex in s.settings.excluded_dbs {
+        let pk = vdj_core.canonical_key(prev_ex)
+        if !found_default_keys.contains_str(pk) && seen_excluded.insert(move pk) {
+            new_excluded_dbs.push(prev_ex.clone())
+        }
+    }
+
+    s.settings.custom_dirs = move new_custom_dirs
+    s.settings.excluded_dbs = new_excluded_dbs.clone()
+    s.options.excluded_dbs = move new_excluded_dbs
+    if s.extra_dirs.len() == 0u64 {
+        let _ = vdj_core.save_settings(s.settings)
+    }
+
+    s.report = vdj_core.run_scan_selected_dbs(checked_paths.view_of())
+    s.deselected_songs = Set.new<u64>()
+    s.deselected_lists = Set.new<u64>()
+    s.page = 0u64
+    s.backups = vdj_core.list_backups(vdj_core.backup_root_for(s.report.primary_home))
+    recompute_plan(mut s)
+
+    s.scan_modal.scan_token += 1u64
+    s.scan_modal.session = .None
+    s.modal = .None
+    if s.report.vdj_running {
+        s.status_msg = "VirtualDJ is running — close it before cleaning."
+        s.status_is_error = true
+    } else {
+        s.status_msg = "Loaded ${s.report.db_files.len()} selected database(s) (${s.report.total_songs} songs)."
+        s.status_is_error = false
+    }
+}
+
 /// Applies one UI `Msg` to `AppState`.
 pub fn handle_msg(
     mut s: AppState,
     move msg: Msg,
-    mut _cmds: ui.Cmds<Msg>,
+    mut cmds: ui.Cmds<Msg>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, vdj_core.PlatformProbe, DesktopBridge } {
     match move msg {
         .Rescan => {
             rescan_into(mut s, "Rescan complete.")
         },
-        .AddFolder => {
-            if DesktopBridge.pick_folder("Select VirtualDJ folder") is .Some(chosen) && chosen != "" {
-                s.extra_dirs.push(move chosen)
-                rescan_into(mut s, "Added folder and rescanned.")
+        .OpenScanModal => {
+            let next_tok = s.scan_modal.scan_token + 1u64
+            let mask = vdj_core.PlatformProbe.mounted_drive_mask()
+            let fresh = empty_scan_modal_state()
+            fresh.scan_token = next_tok
+            fresh.mounted_drives = mounted_drive_letters(mask)
+            s.scan_modal = move fresh
+            s.modal = .ScanDatabases
+        },
+        .SetScanModalMode(idx) => {
+            s.scan_modal.mode = match idx {
+                1u64 => .Deep,
+                _ => .Quick,
             }
+        },
+        .ToggleScanDrive(letter) => {
+            toggle_u8_list(mut s.scan_modal.selected_drives, letter)
+        },
+        .PickScanFolder => {
+            if DesktopBridge.pick_folder("Select folder to scan for VirtualDJ databases") is .Some(chosen) && chosen != "" {
+                let target_key = vdj_core.canonical_key(chosen)
+                let exists = false
+                for r in s.scan_modal.custom_search_roots {
+                    if vdj_core.canonical_key(r) == target_key {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    s.scan_modal.custom_search_roots.push(move chosen)
+                }
+            }
+        },
+        .RemoveScanFolder(idx) => {
+            let next: Vec<str> = []
+            for i in 0..s.scan_modal.custom_search_roots.len() {
+                if i != idx {
+                    next.push(s.scan_modal.custom_search_roots[i].clone())
+                }
+            }
+            s.scan_modal.custom_search_roots = move next
+        },
+        .StartDbScan => {
+            s.scan_modal.scan_token += 1u64
+            let tok = s.scan_modal.scan_token
+            s.scan_modal.session = .None
+            s.scan_modal.stopped_early = false
+            let mask = vdj_core.PlatformProbe.mounted_drive_mask()
+            match s.scan_modal.mode {
+                .Quick => {
+                    let sess = vdj_core.DbScanSession.start_quick(s.settings.custom_dirs.view_of(), mask)
+                    s.scan_modal.dirs_scanned = sess.dirs_scanned
+                    s.scan_modal.files_checked = sess.files_checked
+                    s.scan_modal.current_dir = ""
+                    s.scan_modal.found_dbs = std.mem.replace(mut sess.found, [])
+                    preselect_found_dbs(mut s.scan_modal, s.settings.excluded_dbs.view_of())
+                    s.scan_modal.stage = .Results
+                },
+                .Deep => {
+                    let sess = vdj_core.DbScanSession.start_deep(
+                        s.scan_modal.selected_drives.view_of(),
+                        s.scan_modal.custom_search_roots.view_of(),
+                        mask,
+                    )
+                    s.scan_modal.dirs_scanned = sess.dirs_scanned
+                    s.scan_modal.files_checked = sess.files_checked
+                    s.scan_modal.found_dbs = []
+                    s.scan_modal.selected_db_keys = Set.new<str>()
+                    if sess.done {
+                        s.scan_modal.current_dir = ""
+                        s.scan_modal.stage = .Results
+                    } else {
+                        s.scan_modal.current_dir = sess.current_dir.clone()
+                        s.scan_modal.session = .Some(move sess)
+                        s.scan_modal.stage = .Scanning
+                        cmds.after(std.time.millis(10i64), .StepDbScan(tok))
+                    }
+                },
+            }
+        },
+        .StepDbScan(tok) => {
+            if tok != s.scan_modal.scan_token || !(s.modal is .ScanDatabases) || !(s.scan_modal.stage is .Scanning) {
+                return
+            }
+            let taken = std.mem.replace(mut s.scan_modal.session, .None)
+            let .Some(sess) = move taken else { return }
+            let finished = sess.step(30u64)
+            s.scan_modal.dirs_scanned = sess.dirs_scanned
+            s.scan_modal.files_checked = sess.files_checked
+            if finished {
+                s.scan_modal.current_dir = ""
+                s.scan_modal.found_dbs = std.mem.replace(mut sess.found, [])
+                s.scan_modal.stopped_early = sess.stopped_early
+                preselect_found_dbs(mut s.scan_modal, s.settings.excluded_dbs.view_of())
+                s.scan_modal.stage = .Results
+            } else {
+                s.scan_modal.current_dir = sess.current_dir.clone()
+                s.scan_modal.found_dbs = clone_found_dbs(sess.found.view_of())
+                s.scan_modal.session = .Some(move sess)
+                cmds.after(std.time.millis(10i64), .StepDbScan(tok))
+            }
+        },
+        .StopDbScan => {
+            s.scan_modal.scan_token += 1u64
+            let taken = std.mem.replace(mut s.scan_modal.session, .None)
+            if move taken is .Some(sess) {
+                sess.stop()
+                s.scan_modal.dirs_scanned = sess.dirs_scanned
+                s.scan_modal.files_checked = sess.files_checked
+                s.scan_modal.found_dbs = std.mem.replace(mut sess.found, [])
+                preselect_found_dbs(mut s.scan_modal, s.settings.excluded_dbs.view_of())
+            }
+            s.scan_modal.current_dir = ""
+            s.scan_modal.stopped_early = true
+            s.scan_modal.stage = .Results
+        },
+        .BackToScanConfig => {
+            s.scan_modal.scan_token += 1u64
+            s.scan_modal.session = .None
+            s.scan_modal.stopped_early = false
+            s.scan_modal.current_dir = ""
+            s.scan_modal.stage = .Configure
+        },
+        .ToggleFoundDb(idx) => {
+            if idx >= s.scan_modal.found_dbs.len() { return }
+            let key = vdj_core.canonical_key(s.scan_modal.found_dbs[idx].path)
+            if !s.scan_modal.selected_db_keys.remove(key) {
+                let _ = s.scan_modal.selected_db_keys.insert(move key)
+            }
+        },
+        .SelectAllFoundDbs => {
+            let next = Set.new<str>()
+            for i in 0..s.scan_modal.found_dbs.len() {
+                let _ = next.insert(vdj_core.canonical_key(s.scan_modal.found_dbs[i].path))
+            }
+            s.scan_modal.selected_db_keys = move next
+        },
+        .SelectNoneFoundDbs => {
+            s.scan_modal.selected_db_keys = Set.new<str>()
+        },
+        .ApplyScannedDbs => {
+            apply_selected_scan_dbs(mut s)
+        },
+        .ResetSavedSettings => {
+            s.scan_modal.scan_token += 1u64
+            s.scan_modal.session = .None
+            s.settings = vdj_core.AppSettings.defaults()
+            s.options.excluded_dbs = []
+            if s.extra_dirs.len() == 0u64 {
+                let _ = vdj_core.clear_settings()
+            }
+            s.modal = .None
+            rescan_into(mut s, "Reset saved database settings and rescanned.")
         },
         .CheckVdjStatus => {
             s.report.vdj_running = vdj_core.PlatformProbe.is_vdj_running()
@@ -459,6 +845,8 @@ pub fn handle_msg(
             }
         },
         .CloseModal => {
+            s.scan_modal.scan_token += 1u64
+            s.scan_modal.session = .None
             s.modal = .None
         },
     }

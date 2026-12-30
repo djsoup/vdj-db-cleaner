@@ -13,7 +13,8 @@ pub struct Discovery {
     pub warnings: Vec<str>
 }
 
-priv fn safe_exists(path: str) -> bool needs { std.sys.Fs } {
+/// Best-effort existence check that treats I/O errors as missing.
+pub fn safe_exists(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.exists(path)?
     } catch {
@@ -21,12 +22,40 @@ priv fn safe_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn safe_file_size(path: str) -> u64 needs { std.sys.Fs } {
+/// Best-effort file size lookup returning `0` on I/O error.
+pub fn safe_file_size(path: str) -> u64 needs { std.sys.Fs } {
     try {
         std.sys.Fs.stat(path)?.len
     } catch {
         std.sys.IoError { .. } => 0u64,
     }
+}
+
+/// True when `name` matches VirtualDJ's main or legacy v6 database XML filenames.
+pub fn is_vdj_db_filename(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "database.xml")
+        || std.text.eq_ignore_ascii_case(name, "VirtualDJ Local Database v6.xml")
+}
+
+/// Sniffs the first 512 bytes of `path` to confirm it contains a `<VirtualDJ_Database` root tag.
+pub fn is_vdj_database_file(path: str) -> bool needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    let n = try {
+        std.sys.Fs.read_at(fd, 0u64, 512u64, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if n == 0u64 {
+        return false
+    }
+    let head = std.text.from_utf8_lossy(buf.view_of())
+    contains_ignore_ascii_case(head, "<VirtualDJ_Database")
 }
 
 priv fn push_unique_home(mut homes: Vec<str>, mut seen: Set<str>, candidate: str) {
@@ -52,7 +81,7 @@ priv fn push_unique_file(
 }
 
 /// Recursively collects `.vdjfolder` and `.m3u`/`.m3u8` files under `dir`.
-priv fn walk_list_dir(
+pub fn walk_list_dir(
     dir: str,
     default_kind: SourceKind,
     mut out: Vec<DiscoveredFile>,
@@ -90,6 +119,82 @@ priv fn walk_list_dir(
     }
 }
 
+priv fn collect_default_homes() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let homes: Vec<str> = []
+    let seen_homes = Set.new<str>()
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) && local_app != "" {
+        let p = join_path(local_app, "VirtualDJ")
+        if safe_exists(p) {
+            push_unique_home(mut homes, mut seen_homes, p)
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(profile) && profile != "" {
+        let p = join_path(join_path(profile, "Documents"), "VirtualDJ")
+        if safe_exists(p) {
+            push_unique_home(mut homes, mut seen_homes, p)
+        }
+        let od_p = join_path(join_path(join_path(profile, "OneDrive"), "Documents"), "VirtualDJ")
+        if safe_exists(od_p) {
+            push_unique_home(mut homes, mut seen_homes, od_p)
+        }
+    }
+    if std.sys.Env.var("OneDrive") is .Some(onedrive) && onedrive != "" {
+        let p = join_path(join_path(onedrive, "Documents"), "VirtualDJ")
+        if safe_exists(p) {
+            push_unique_home(mut homes, mut seen_homes, p)
+        }
+    }
+    if homes.len() == 0u64 {
+        if std.sys.Env.var("HOME") is .Some(home) && home != "" {
+            let p = join_path(join_path(home, "Documents"), "VirtualDJ")
+            if safe_exists(p) {
+                push_unique_home(mut homes, mut seen_homes, p)
+            }
+        }
+    }
+    homes
+}
+
+priv fn add_home_files(
+    home: str,
+    kind: SourceKind,
+    mut db_files: Vec<DiscoveredFile>,
+    mut seen_dbs: Set<str>,
+    mut list_files: Vec<DiscoveredFile>,
+    mut seen_lists: Set<str>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } {
+    let drv = drive_letter_of(home) ?? 0u8
+    let main_db = join_path(home, "database.xml")
+    if safe_exists(main_db) {
+        push_unique_file(mut db_files, mut seen_dbs, main_db, kind, drv)
+    }
+    let legacy_db = join_path(home, "VirtualDJ Local Database v6.xml")
+    if safe_exists(legacy_db) {
+        push_unique_file(mut db_files, mut seen_dbs, legacy_db, kind, drv)
+    }
+    walk_list_dir(join_path(home, "Folders"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
+    walk_list_dir(join_path(home, "MyLists"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
+    walk_list_dir(join_path(home, "Playlists"), .PlaylistM3u, mut list_files, mut seen_lists, mut warnings, 0u32)
+    walk_list_dir(join_path(home, "History"), .HistoryM3u, mut list_files, mut seen_lists, mut warnings, 0u32)
+}
+
+/// Counts `.vdjfolder` and `.m3u`/`.m3u8` files in sibling `Folders`, `MyLists`, `Playlists`,
+/// and `History` directories next to a discovered database.
+pub fn count_sibling_list_files(dir: str) -> u64 needs { std.sys.Fs } {
+    if dir == "" {
+        return 0u64
+    }
+    let out: Vec<DiscoveredFile> = []
+    let seen = Set.new<str>()
+    let warnings: Vec<str> = []
+    walk_list_dir(join_path(dir, "Folders"), .VdjFolder, mut out, mut seen, mut warnings, 0u32)
+    walk_list_dir(join_path(dir, "MyLists"), .VdjFolder, mut out, mut seen, mut warnings, 0u32)
+    walk_list_dir(join_path(dir, "Playlists"), .PlaylistM3u, mut out, mut seen, mut warnings, 0u32)
+    walk_list_dir(join_path(dir, "History"), .HistoryM3u, mut out, mut seen, mut warnings, 0u32)
+    out.len()
+}
+
 /// Discovers VirtualDJ homes, main/per-drive `database.xml` files, `.vdjfolder`s, playlists, and history.
 pub fn discover_vdj_files(extra_dirs: [str], mounted_mask: u32) -> Discovery needs { std.sys.Env, std.sys.Fs } {
     let homes: Vec<str> = []
@@ -101,27 +206,11 @@ pub fn discover_vdj_files(extra_dirs: [str], mounted_mask: u32) -> Discovery nee
         push_unique_home(mut homes, mut seen_homes, d)
     }
 
-    // Standard Windows VirtualDJ locations (VDJ 2023+ fresh installs use AppData\Local).
+    // Standard Windows VirtualDJ locations (VDJ 2023+ fresh installs use AppData\Local, plus OneDrive).
     if extra_dirs.len() == 0u64 {
-        if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) && local_app != "" {
-            let p = join_path(local_app, "VirtualDJ")
-            if safe_exists(p) {
-                push_unique_home(mut homes, mut seen_homes, p)
-            }
-        }
-        if std.sys.Env.var("USERPROFILE") is .Some(profile) && profile != "" {
-            let p = join_path(join_path(profile, "Documents"), "VirtualDJ")
-            if safe_exists(p) {
-                push_unique_home(mut homes, mut seen_homes, p)
-            }
-        }
-        if homes.len() == 0u64 {
-            if std.sys.Env.var("HOME") is .Some(home) && home != "" {
-                let p = join_path(join_path(home, "Documents"), "VirtualDJ")
-                if safe_exists(p) {
-                    push_unique_home(mut homes, mut seen_homes, p)
-                }
-            }
+        let defaults = collect_default_homes()
+        for p in defaults {
+            push_unique_home(mut homes, mut seen_homes, p)
         }
     }
 
@@ -131,19 +220,7 @@ pub fn discover_vdj_files(extra_dirs: [str], mounted_mask: u32) -> Discovery nee
     let seen_lists = Set.new<str>()
 
     for home in homes {
-        let drv = drive_letter_of(home) ?? 0u8
-        let main_db = join_path(home, "database.xml")
-        if safe_exists(main_db) {
-            push_unique_file(mut db_files, mut seen_dbs, main_db, .MainDb, drv)
-        }
-        let legacy_db = join_path(home, "VirtualDJ Local Database v6.xml")
-        if safe_exists(legacy_db) {
-            push_unique_file(mut db_files, mut seen_dbs, legacy_db, .MainDb, drv)
-        }
-        walk_list_dir(join_path(home, "Folders"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
-        walk_list_dir(join_path(home, "MyLists"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
-        walk_list_dir(join_path(home, "Playlists"), .PlaylistM3u, mut list_files, mut seen_lists, mut warnings, 0u32)
-        walk_list_dir(join_path(home, "History"), .HistoryM3u, mut list_files, mut seen_lists, mut warnings, 0u32)
+        add_home_files(home, .MainDb, mut db_files, mut seen_dbs, mut list_files, mut seen_lists, mut warnings)
     }
 
     // Per-drive external/secondary VirtualDJ databases on currently mounted Windows drives.
@@ -178,5 +255,92 @@ pub fn discover_vdj_files(extra_dirs: [str], mounted_mask: u32) -> Discovery nee
     }
 
     let primary_home: str = if homes.len() > 0u64 { homes[0u64].clone() } else { "" }
+    Discovery { vdj_homes: homes, primary_home, db_files, list_files, warnings }
+}
+
+/// Runs default Quick Scan discovery and merges in any saved custom database folders.
+pub fn discover_merged_vdj_files(custom_dirs: [str], mounted_mask: u32) -> Discovery needs { std.sys.Env, std.sys.Fs } {
+    let base = discover_vdj_files([], mounted_mask)
+    let homes = base.vdj_homes
+    let db_files = base.db_files
+    let list_files = base.list_files
+    let warnings = base.warnings
+
+    let seen_homes = Set.new<str>()
+    for i in 0..homes.len() {
+        let _ = seen_homes.insert(canonical_key(homes[i]))
+    }
+    let seen_dbs = Set.new<str>()
+    for i in 0..db_files.len() {
+        let _ = seen_dbs.insert(canonical_key(db_files[i].path))
+    }
+    let seen_lists = Set.new<str>()
+    for i in 0..list_files.len() {
+        let _ = seen_lists.insert(canonical_key(list_files[i].path))
+    }
+
+    for d in custom_dirs {
+        let t = d.trim()
+        if t == "" || !safe_exists(t) { continue }
+        push_unique_home(mut homes, mut seen_homes, t)
+        add_home_files(t, .DriveDb, mut db_files, mut seen_dbs, mut list_files, mut seen_lists, mut warnings)
+    }
+
+    let primary_home: str = if base.primary_home != "" {
+        base.primary_home
+    } else if homes.len() > 0u64 {
+        homes[0u64].clone()
+    } else {
+        ""
+    }
+    Discovery { vdj_homes: homes, primary_home, db_files, list_files, warnings }
+}
+
+/// Builds a `Discovery` strictly from the user-selected database paths, automatically including
+/// sibling `Folders`, `MyLists`, `Playlists`, and `History` directories next to each database.
+pub fn discover_from_db_paths(db_paths: [str]) -> Discovery needs { std.sys.Env, std.sys.Fs } {
+    let default_homes = collect_default_homes()
+    let default_home_keys = Set.new<str>()
+    for i in 0..default_homes.len() {
+        let _ = default_home_keys.insert(canonical_key(default_homes[i]))
+    }
+
+    let homes: Vec<str> = []
+    let seen_homes = Set.new<str>()
+    let db_files: Vec<DiscoveredFile> = []
+    let seen_dbs = Set.new<str>()
+    let list_files: Vec<DiscoveredFile> = []
+    let seen_lists = Set.new<str>()
+    let warnings: Vec<str> = []
+    let preferred_primary: str = ""
+
+    for raw in db_paths {
+        let p = raw.trim()
+        if p == "" || !safe_exists(p) { continue }
+        let dir = parent_dir(p)
+        let dir_key = canonical_key(dir)
+        let is_main = default_home_keys.contains(dir_key)
+        if is_main && preferred_primary == "" {
+            preferred_primary = dir.clone()
+        }
+        let drv = drive_letter_of(p) ?? 0u8
+        let kind: SourceKind = if is_main { .MainDb } else { .DriveDb }
+        push_unique_file(mut db_files, mut seen_dbs, p, kind, drv)
+        if dir != "" {
+            push_unique_home(mut homes, mut seen_homes, dir)
+            walk_list_dir(join_path(dir, "Folders"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
+            walk_list_dir(join_path(dir, "MyLists"), .VdjFolder, mut list_files, mut seen_lists, mut warnings, 0u32)
+            walk_list_dir(join_path(dir, "Playlists"), .PlaylistM3u, mut list_files, mut seen_lists, mut warnings, 0u32)
+            walk_list_dir(join_path(dir, "History"), .HistoryM3u, mut list_files, mut seen_lists, mut warnings, 0u32)
+        }
+    }
+
+    let primary_home: str = if preferred_primary != "" {
+        preferred_primary
+    } else if homes.len() > 0u64 {
+        homes[0u64].clone()
+    } else {
+        ""
+    }
     Discovery { vdj_homes: homes, primary_home, db_files, list_files, warnings }
 }

@@ -196,3 +196,71 @@ test "apply_plan refuses to run while VirtualDJ process is active" {
         assert (try vdj_core.apply_plan(report, plan, "0.1.0", false)) is .Err(.VdjRunning)
     }
 }
+
+test "deep scanner verifies XML header, skips system and backup dirs, counts sibling lists, and stops early" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Clock.Fixed, vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false) } {
+        let valid_db = "<VirtualDJ_Database Version=\"2026\"><Song FilePath=\"/music/a.mp3\" Flag=\"0\" /></VirtualDJ_Database>"
+        put_file("/scan_root/MyVDJ/database.xml", valid_db)?
+        put_file("/scan_root/MyVDJ/Folders/Crate.vdjfolder", "<VirtualFolder />")?
+        put_file("/scan_root/MyVDJ/History/2026-01-01.m3u", "#EXTM3U\n")?
+        put_file("/scan_root/Fake/database.xml", "<settings><foo /></settings>")?
+        put_file("/scan_root/AppData/Local/VirtualDJ/VirtualDJ Local Database v6.xml", valid_db)?
+        put_file("/scan_root/Windows/Temp/database.xml", valid_db)?
+        put_file("/scan_root/VDJ-DB-Cleaner-Backups/backup-1/database.xml", valid_db)?
+        put_file("/scan_root/node_modules/pkg/database.xml", valid_db)?
+
+        let roots: Vec<str> = ["/scan_root"]
+        let sess = vdj_core.DbScanSession.start_deep([], roots.view_of(), vdj_core.drive_bit('C'))
+        assert !sess.done
+        let safety: u64 = 0u64
+        while !sess.done && safety < 50u64 {
+            let _ = sess.step(1u64)
+            safety += 1u64
+        }
+        assert sess.done
+        assert !sess.stopped_early
+        assert sess.found.len() == 2u64
+
+        let saw_my_vdj = false
+        let saw_appdata = false
+        let my_vdj_lists: u64 = 0u64
+        for i in 0..sess.found.len() {
+            if sess.found[i].path == "/scan_root/MyVDJ/database.xml" {
+                saw_my_vdj = true
+                my_vdj_lists = sess.found[i].sibling_list_count
+            } else if sess.found[i].path == "/scan_root/AppData/Local/VirtualDJ/VirtualDJ Local Database v6.xml" {
+                saw_appdata = true
+            }
+        }
+        assert saw_my_vdj
+        assert saw_appdata
+        assert my_vdj_lists == 2u64
+
+        let early = vdj_core.DbScanSession.start_deep([], roots.view_of(), vdj_core.drive_bit('C'))
+        let _ = early.step(2u64)
+        early.stop()
+        assert early.done
+        assert early.stopped_early
+    }
+}
+
+test "settings save and load round-trip custom_dirs and excluded_dbs under MemFs" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/VDJ-DB-Cleaner/settings.json"
+        let empty = vdj_core.load_settings_from(path)
+        assert empty.custom_dirs.len() == 0u64
+        assert empty.excluded_dbs.len() == 0u64
+
+        let saved = vdj_core.AppSettings {
+            version: 1u64,
+            custom_dirs: [r"D:\OldVDJ", r"E:\Backup\VirtualDJ"],
+            excluded_dbs: [r"C:\Users\DJ\Documents\VirtualDJ\database.xml"],
+        }
+        assert vdj_core.save_settings_to(path, saved)
+        let loaded = vdj_core.load_settings_from(path)
+        assert loaded == saved
+        assert vdj_core.format_byte_size(512u64) == "512 B"
+        assert vdj_core.format_byte_size(2048u64) == "2 KB"
+        assert vdj_core.format_byte_size(2u64 * 1024u64 * 1024u64 + 524288u64) == "2.5 MB"
+    }
+}
