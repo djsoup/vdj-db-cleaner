@@ -32,11 +32,7 @@ pub enum CliAction {
 }
 
 priv fn write_stdout(text: str) needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out(text)?
-    } catch {
-        std.sys.IoError { .. } => (),
-    }
+    std.sys.Stdio.write_out(text) ?? ()
 }
 
 priv fn parse_history_mode(val: str) -> Option<vdj_core.HistoryMode> {

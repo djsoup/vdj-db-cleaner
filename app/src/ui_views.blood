@@ -525,7 +525,7 @@ priv fn draw_modals(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
 
     let restore_idx: u64 = match s.modal {
         .ConfirmRestore { idx } => idx,
-        _ => 0u64,
+        .None | .ConfirmClean | .Backups => 0u64,
     }
     ui.kit.dialog(mut v, "confirm_restore", s.modal is .ConfirmRestore { .. }, "Restore Backup?", .Dark, .OpenBackups) { mut v =>
         if restore_idx < s.backups.len() {

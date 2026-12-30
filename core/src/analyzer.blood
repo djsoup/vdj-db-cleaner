@@ -82,7 +82,17 @@ pub fn run_scan(extra_dirs: [str]) -> ScanReport needs { std.sys.Env, std.sys.Fs
                 report.warnings.push("Skipping malformed database $path: $detail")
                 continue
             },
-            _ => {
+            CoreError.Io { detail, .. } => {
+                report.db_files[i].error_message = detail.clone()
+                report.warnings.push("Skipping database due to I/O error: $detail")
+                continue
+            },
+            CoreError.BackupInvalid { detail, .. } => {
+                report.db_files[i].error_message = detail.clone()
+                report.warnings.push("Skipping database due to invalid backup: $detail")
+                continue
+            },
+            CoreError.VdjRunning | CoreError.NoFilesSelected => {
                 report.db_files[i].error_message = "Parse error"
                 continue
             },
@@ -120,7 +130,17 @@ pub fn run_scan(extra_dirs: [str]) -> ScanReport needs { std.sys.Env, std.sys.Fs
                         report.warnings.push("Skipping malformed folder $path: $detail")
                         continue
                     },
-                    _ => {
+                    CoreError.Io { detail, .. } => {
+                        report.list_files[i].error_message = detail.clone()
+                        report.warnings.push("Skipping folder due to I/O error: $detail")
+                        continue
+                    },
+                    CoreError.BackupInvalid { detail, .. } => {
+                        report.list_files[i].error_message = detail.clone()
+                        report.warnings.push("Skipping folder due to invalid backup: $detail")
+                        continue
+                    },
+                    CoreError.VdjRunning | CoreError.NoFilesSelected => {
                         report.list_files[i].error_message = "Parse error"
                         continue
                     },

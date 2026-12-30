@@ -25,18 +25,17 @@ test "cli parser handles flags, defaults, and invalid input" {
     assert vdj_cleaner.parse_cli_args(ver.view_of()) is .ShowVersion
 
     let clean_args: Vec<str> = ["--clean", "--vdj-dir", r"C:\VDJ", "--history-mode", "tombstone", "--purge-drive", "z", "--include-hidden-netsearch"]
-    match vdj_cleaner.parse_cli_args(clean_args.view_of()) {
-        .Clean { vdj_dirs, options, dry_run, force_while_running } => {
-            assert vdj_dirs.len() == 1u64
-            assert options.history_mode is .TombstoneKeepHistory
-            assert options.netsearch_mode is .HiddenOnly
-            assert options.retired_drives.len() == 1u64
-            assert options.retired_drives[0u64] == 'Z'
-            assert !dry_run
-            assert !force_while_running
-        },
-        _ => assert false,
+    let .Clean { vdj_dirs, options, dry_run, force_while_running } = vdj_cleaner.parse_cli_args(clean_args.view_of()) else {
+        assert false
+        return
     }
+    assert vdj_dirs.len() == 1u64
+    assert options.history_mode is .TombstoneKeepHistory
+    assert options.netsearch_mode is .HiddenOnly
+    assert options.retired_drives.len() == 1u64
+    assert options.retired_drives[0u64] == 'Z'
+    assert !dry_run
+    assert !force_while_running
 
     let bad: Vec<str> = ["--history-mode", "nope"]
     assert vdj_cleaner.parse_cli_args(bad.view_of()) is .Invalid { .. }

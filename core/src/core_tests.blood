@@ -193,13 +193,6 @@ test "apply_plan refuses to run while VirtualDJ process is active" {
         let dirs: Vec<str> = ["/vdj"]
         let report = vdj_core.run_scan(dirs.view_of())
         let plan = vdj_core.build_plan(report, vdj_core.CleanupOptions.defaults(), Set.new<u64>(), Set.new<u64>())
-        let blocked = try {
-            let _ = vdj_core.apply_plan(report, plan, "0.1.0", false)?
-            false
-        } catch {
-            vdj_core.CoreError.VdjRunning => true,
-            _ => false,
-        }
-        assert blocked
+        assert (try vdj_core.apply_plan(report, plan, "0.1.0", false)) is .Err(.VdjRunning)
     }
 }

@@ -67,11 +67,7 @@ pub fn expand_leading_line_ws(raw: [u8], start: u64) -> u64 {
 priv fn parse_u64_lenient(s: str) -> u64 {
     let t = s.trim()
     if t == "" { return 0u64 }
-    try {
-        std.num.parse_u64(t)?
-    } catch {
-        _ => 0u64,
-    }
+    std.num.parse_u64(t) ?? 0u64
 }
 
 /// Finds the first attribute matching `target` ignoring ASCII case (for tolerant VDJ XML variants).
