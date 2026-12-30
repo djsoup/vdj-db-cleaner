@@ -14,7 +14,6 @@ Package {
         Dep { name: "vdj_core", caps: [.Clock, .Env, .Fs] },
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
-        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
         Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "motion", source: .Blood },
     ]
@@ -30,8 +29,8 @@ Package {
         }
         windows: Link {
             c_sources: ["c/vdj_win.c"]
-            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
-            libs: ["kernel32"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"]
+            libs: ["kernel32", "shell32", "ole32", "uuid"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

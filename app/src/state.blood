@@ -272,30 +272,15 @@ pub fn handle_msg(
     mut s: AppState,
     move msg: Msg,
     mut _cmds: ui.Cmds<Msg>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, vdj_core.PlatformProbe, ui.desktop.Host } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, vdj_core.PlatformProbe, DesktopBridge } {
     match move msg {
         .Rescan => {
             rescan_into(mut s, "Rescan complete.")
         },
         .AddFolder => {
-            let opts = ui.desktop.OpenFileOptions {
-                title: .Some("Select VirtualDJ folder"),
-                prompt: .Some("Add Folder"),
-                can_choose_files: false,
-                can_choose_directories: true,
-                allows_multiple: false,
-            }
-            try {
-                if ui.desktop.open_files(opts)? is .Some(paths) && paths.len() > 0u64 {
-                    let chosen = paths[0u64].clone()
-                    s.extra_dirs.push(move chosen)
-                    rescan_into(mut s, "Added folder and rescanned.")
-                }
-            } catch {
-                e => {
-                    s.status_msg = "Could not open folder picker: $e"
-                    s.status_is_error = true
-                },
+            if DesktopBridge.pick_folder("Select VirtualDJ folder") is .Some(chosen) && chosen != "" {
+                s.extra_dirs.push(move chosen)
+                rescan_into(mut s, "Added folder and rescanned.")
             }
         },
         .CheckVdjStatus => {
@@ -419,13 +404,9 @@ pub fn handle_msg(
         .RevealBackup(idx) => {
             if idx < s.backups.len() {
                 let dir = s.backups[idx].dir.clone()
-                try {
-                    ui.desktop.reveal_file(dir)?
-                } catch {
-                    e => {
-                        s.status_msg = "Could not reveal backup: $e"
-                        s.status_is_error = true
-                    },
+                if !DesktopBridge.reveal_path(dir) {
+                    s.status_msg = "Could not open backup folder: $dir"
+                    s.status_is_error = true
                 }
             }
         },
@@ -453,45 +434,28 @@ pub fn handle_msg(
         },
         .OpenBackupRoot => {
             let root = vdj_core.backup_root_for(s.report.primary_home)
-            try {
-                ui.desktop.reveal_file(root)?
-            } catch {
-                e => {
-                    s.status_msg = "Could not open backup folder: $e"
-                    s.status_is_error = true
-                },
+            if !DesktopBridge.reveal_path(root) {
+                s.status_msg = "Could not open backup folder: $root"
+                s.status_is_error = true
             }
         },
         .ExportReport => {
-            let opts = ui.desktop.SaveFileOptions {
-                title: .Some("Export Audit Report"),
-                prompt: .Some("Save Report"),
-                default_name: .Some("vdj-audit-report.csv"),
-                allowed_extensions: ["csv", "txt"],
-            }
-            try {
-                if ui.desktop.save_file(opts)? is .Some(dest) && dest != "" {
-                    let body = if vdj_core.ends_with_ignore_ascii_case(dest, ".txt") {
-                        vdj_core.format_report_text(s.report, s.plan)
-                    } else {
-                        vdj_core.format_report_csv(s.report)
-                    }
-                    try {
-                        std.sys.Fs.write_atomic(dest, body)?
-                        s.status_msg = "Report exported to $dest"
-                        s.status_is_error = false
-                    } catch {
-                        std.sys.IoError { kind, path } => {
-                            s.status_msg = "Failed to export $path ($kind)"
-                            s.status_is_error = true
-                        },
-                    }
+            if DesktopBridge.save_report_file("Export Audit Report", "vdj-audit-report.csv") is .Some(dest) && dest != "" {
+                let body = if vdj_core.ends_with_ignore_ascii_case(dest, ".txt") {
+                    vdj_core.format_report_text(s.report, s.plan)
+                } else {
+                    vdj_core.format_report_csv(s.report)
                 }
-            } catch {
-                e => {
-                    s.status_msg = "Save dialog failed: $e"
-                    s.status_is_error = true
-                },
+                try {
+                    std.sys.Fs.write_atomic(dest, body)?
+                    s.status_msg = "Report exported to $dest"
+                    s.status_is_error = false
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        s.status_msg = "Failed to export $path ($kind)"
+                        s.status_is_error = true
+                    },
+                }
             }
         },
         .CloseModal => {

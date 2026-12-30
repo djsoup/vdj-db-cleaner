@@ -77,7 +77,7 @@ pub fn apply_plan(
         let raw = try {
             std.sys.Fs.read(db_path)?
         } catch {
-            e => fail io_err(db_path.clone(), e),
+            e => fail io_err(db_path, e),
         }
         let rewritten = rewrite_database_xml(raw.view_of(), db_songs.view_of(), db_acts.view_of(), db_path)?
         let rel = join_path("files", safe_backup_leaf(next_idx, db_path))
@@ -109,7 +109,7 @@ pub fn apply_plan(
         let raw = try {
             std.sys.Fs.read(f_path)?
         } catch {
-            e => fail io_err(f_path.clone(), e),
+            e => fail io_err(f_path, e),
         }
         let rewritten = match report.list_files[f_idx].kind {
             .VdjFolder => rewrite_vdjfolder(raw.view_of(), f_entries.view_of(), f_remove.view_of(), f_path)?,
@@ -141,7 +141,7 @@ pub fn apply_plan(
     try {
         std.sys.Fs.make_dir_all(files_dir)?
     } catch {
-        e => fail io_err(files_dir.clone(), e),
+        e => fail io_err(files_dir, e),
     }
 
     let manifest_entries: Vec<BackupEntry> = []
@@ -150,7 +150,7 @@ pub fn apply_plan(
         try {
             std.sys.Fs.write_atomic(bpath, item.original_bytes.view_of())?
         } catch {
-            e => fail io_err(bpath.clone(), e),
+            e => fail io_err(bpath, e),
         }
         manifest_entries.push(BackupEntry {
             original_path: item.original_path.clone(),
@@ -177,7 +177,7 @@ pub fn apply_plan(
     try {
         std.sys.Fs.write_atomic(manifest_path, manifest_json)?
     } catch {
-        e => fail io_err(manifest_path.clone(), e),
+        e => fail io_err(manifest_path, e),
     }
 
     let modified: u64 = 0u64
@@ -185,7 +185,7 @@ pub fn apply_plan(
         try {
             std.sys.Fs.write_atomic(item.original_path, item.new_bytes.view_of())?
         } catch {
-            e => fail io_err(item.original_path.clone(), e),
+            e => fail io_err(item.original_path, e),
         }
         modified += 1u64
     }
@@ -318,13 +318,13 @@ pub fn restore_backup(
             try {
                 std.sys.Fs.make_dir_all(pdir)?
             } catch {
-                e => fail io_err(pdir.clone(), e),
+                e => fail io_err(pdir, e),
             }
         }
         try {
             std.sys.Fs.write_atomic(dest, payloads[i].1.view_of())?
         } catch {
-            e => fail io_err(dest.clone(), e),
+            e => fail io_err(dest, e),
         }
         restored += 1u64
     }

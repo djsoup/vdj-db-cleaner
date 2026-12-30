@@ -9,7 +9,7 @@ priv fn put_text(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoEr
     std.sys.Fs.write_atomic(path, body)?
 }
 
-priv fn step_on(mut s: vdj_cleaner.AppState, move msg: vdj_cleaner.Msg, move cmds: ui.Cmds<vdj_cleaner.Msg>) -> ui.Cmds<vdj_cleaner.Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, vdj_core.PlatformProbe, ui.desktop.Host } {
+priv fn step_on(mut s: vdj_cleaner.AppState, move msg: vdj_cleaner.Msg, move cmds: ui.Cmds<vdj_cleaner.Msg>) -> ui.Cmds<vdj_cleaner.Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, vdj_core.PlatformProbe, vdj_cleaner.DesktopBridge } {
     vdj_cleaner.handle_msg(mut s, move msg, mut cmds)
     move cmds
 }
@@ -47,7 +47,7 @@ test "headless UI renders, switches tabs and history mode, confirms clean, and r
         std.sys.MemFs,
         std.sys.Clock.Fixed,
         vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false),
-        ui.desktop.Host.Memory,
+        vdj_cleaner.MockDesktopBridge,
     } {
         put_text("/music/live.mp3", "ok")?
         let db = "<VirtualDJ_Database><Song FilePath=\"/music/live.mp3\" Flag=\"0\" /><Song FilePath=\"/music/gone.mp3\" Flag=\"16\" /></VirtualDJ_Database>"

@@ -104,7 +104,7 @@ priv fn process_db_token(
             if !in_song && is_song {
                 let id = next_id
                 next_id += 1u64
-                let rec = empty_song_record(id, db_index, db_path.clone())
+                let rec = empty_song_record(id, db_index, db_path)
                 rec.block_start = expand_leading_line_ws(raw, tok_abs_start)
                 rec.block_end = tok_abs_end
                 rec.open_start = tok_abs_start

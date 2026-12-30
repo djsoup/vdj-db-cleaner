@@ -6,6 +6,9 @@ pub extern service WinProbeSys {
     fn mounted_drives() -> u32 = "vdj_win_mounted_drives"
     fn is_vdj_running() -> i32 = "vdj_win_is_vdj_running"
     fn attach_console_if_needed() -> i32 = "vdj_win_attach_console_if_needed"
+    fn pick_folder(title: [u8], mut out: [u8], mut out_len: u64) -> i32 = "vdj_win_pick_folder"
+    fn save_report(title: [u8], default_name: [u8], mut out: [u8], mut out_len: u64) -> i32 = "vdj_win_save_report"
+    fn reveal_path(path: [u8]) -> i32 = "vdj_win_reveal_path"
 }
 
 /// Live `vdj_core.PlatformProbe` implementation backed by `WinProbeSys`.
@@ -16,4 +19,56 @@ pub layer LivePlatformProbe: vdj_core.PlatformProbe needs { WinProbeSys } {
     fn is_vdj_running() -> bool {
         WinProbeSys.is_vdj_running() != 0i32
     }
+}
+
+/// Narrow native desktop shell bridge replacing external `ui.desktop` (avoids Blood v0.0.27's
+/// external-package MSVC `__asm__` preprocessor refusal on Windows SDK 10.0.26100.0).
+pub service DesktopBridge {
+    fn pick_folder(title: str) -> Option<str>
+    fn save_report_file(title: str, default_name: str) -> Option<str>
+    fn reveal_path(path: str) -> bool
+}
+
+priv fn decode_dialog_path(rc: i32, raw: std.bytes.Bytes, written: u64) -> Option<str> {
+    if rc != 0i32 || written == 0u64 || written > 8192u64 {
+        return .None
+    }
+    let path = std.text.from_utf8_slice(raw.view_of()[0u64..written]) ?? ""
+    if path == "" {
+        .None
+    } else {
+        .Some(move path)
+    }
+}
+
+/// Live `DesktopBridge` implementation backed by `app/c/vdj_win.c` (or stub on non-Windows).
+pub layer LiveDesktopBridge: DesktopBridge needs { WinProbeSys } {
+    fn pick_folder(title: str) -> Option<str> {
+        let tb: [u8] = title
+        let raw = std.bytes.Bytes.zeroed(8192u64)
+        let out: [u8] = raw.slice_mut(0u64, 8192u64)
+        let written: u64 = 0u64
+        let rc = WinProbeSys.pick_folder(tb, mut out, mut written)
+        decode_dialog_path(rc, raw, written)
+    }
+    fn save_report_file(title: str, default_name: str) -> Option<str> {
+        let tb: [u8] = title
+        let nb: [u8] = default_name
+        let raw = std.bytes.Bytes.zeroed(8192u64)
+        let out: [u8] = raw.slice_mut(0u64, 8192u64)
+        let written: u64 = 0u64
+        let rc = WinProbeSys.save_report(tb, nb, mut out, mut written)
+        decode_dialog_path(rc, raw, written)
+    }
+    fn reveal_path(path: str) -> bool {
+        let pb: [u8] = path
+        WinProbeSys.reveal_path(pb) == 0i32
+    }
+}
+
+/// Deterministic mock `DesktopBridge` for headless tests.
+pub layer MockDesktopBridge: DesktopBridge {
+    fn pick_folder(_title: str) -> Option<str> { .None }
+    fn save_report_file(_title: str, _default_name: str) -> Option<str> { .None }
+    fn reveal_path(_path: str) -> bool { true }
 }

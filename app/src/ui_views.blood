@@ -72,19 +72,23 @@ priv fn list_is_checked(s: AppState, entry_idx: u64) -> bool {
     }
 }
 
+priv struct KpiCardSpec {
+    key: str
+    title: str
+    value: str
+    subtitle: str
+    accent: ui.Color
+    target_tab: u64
+    active: bool
+}
+
 priv fn draw_kpi_card(
     mut v: ui.View<Msg>,
-    key: str,
-    title: str,
-    value: str,
-    subtitle: str,
-    accent: ui.Color,
-    target_tab: u64,
-    active: bool,
+    spec: KpiCardSpec,
     t: ui.Theme,
 ) {
-    let border_col = if active { accent } else { t.border }
-    let bg_col = if active { ui.Color.mix_srgb(t.surface, accent, 0.12) } else { t.surface }
+    let border_col = if spec.active { spec.accent } else { t.border }
+    let bg_col = if spec.active { ui.Color.mix_srgb(t.surface, spec.accent, 0.12) } else { t.surface }
     let st = v.style(ui.Style {
         bg: .Some(bg_col)
         hover_bg: .Some(ui.Color.mix_srgb(t.surface, t.border, 0.5))
@@ -96,13 +100,13 @@ priv fn draw_kpi_card(
     })
     let title_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
     let val_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(accent) })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st }) { mut v =>
-        v.text("label", title, title_st)
-        v.text("value", value, val_st)
-        v.text("sub", subtitle, sub_st)
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(spec.accent) })
+    v.col(spec.key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st }) { mut v =>
+        v.text("label", spec.title, title_st)
+        v.text("value", spec.value, val_st)
+        v.text("sub", spec.subtitle, sub_st)
     }
-    v.on_click(.SelectTab(target_tab))
+    v.on_click(.SelectTab(spec.target_tab))
 }
 
 priv fn draw_header(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
@@ -551,24 +555,56 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             draw_header(s, mut v, t)
             v.row("kpis", ui.Box { gap: 10.0 }) { mut v =>
                 draw_kpi_card(
-                    mut v, "kpi_miss", "Missing Files", "${s.report.missing_count}",
-                    "Not found on mounted drives",
-                    ui.Color.from_rgb(0xf87171u32, 1.0), 1u64, s.tab is .Missing, t,
+                    mut v,
+                    KpiCardSpec {
+                        key: "kpi_miss",
+                        title: "Missing Files",
+                        value: "${s.report.missing_count}",
+                        subtitle: "Not found on mounted drives",
+                        accent: ui.Color.from_rgb(0xf87171u32, 1.0),
+                        target_tab: 1u64,
+                        active: s.tab is .Missing,
+                    },
+                    t,
                 )
                 draw_kpi_card(
-                    mut v, "kpi_hid", "Hidden Flag=1", "${s.report.hidden_count}",
-                    "Removed from Search DB ghosts",
-                    ui.Color.from_rgb(0xf59e0bu32, 1.0), 2u64, s.tab is .HiddenGhosts, t,
+                    mut v,
+                    KpiCardSpec {
+                        key: "kpi_hid",
+                        title: "Hidden Flag=1",
+                        value: "${s.report.hidden_count}",
+                        subtitle: "Removed from Search DB ghosts",
+                        accent: ui.Color.from_rgb(0xf59e0bu32, 1.0),
+                        target_tab: 2u64,
+                        active: s.tab is .HiddenGhosts,
+                    },
+                    t,
                 )
                 draw_kpi_card(
-                    mut v, "kpi_lists", "Lists & History", "$list_hist_total",
-                    "${s.report.dead_list_count} list / ${s.report.dead_history_count} history",
-                    ui.Color.from_rgb(0x60a5fau32, 1.0), 3u64, s.tab is .ListsAndHistory, t,
+                    mut v,
+                    KpiCardSpec {
+                        key: "kpi_lists",
+                        title: "Lists & History",
+                        value: "$list_hist_total",
+                        subtitle: "${s.report.dead_list_count} list / ${s.report.dead_history_count} history",
+                        accent: ui.Color.from_rgb(0x60a5fau32, 1.0),
+                        target_tab: 3u64,
+                        active: s.tab is .ListsAndHistory,
+                    },
+                    t,
                 )
                 draw_kpi_card(
-                    mut v, "kpi_net_off", "NetSearch & Offline", "$net_off_total",
-                    "${s.report.netsearch_count} stream / ${s.report.offline_song_count} offline",
-                    ui.Color.from_rgb(0xa78bfau32, 1.0), 5u64, s.tab is .OfflineDrives, t,
+                    mut v,
+                    KpiCardSpec {
+                        key: "kpi_net_off",
+                        title: "NetSearch & Offline",
+                        value: "$net_off_total",
+                        subtitle: "${s.report.netsearch_count} stream / ${s.report.offline_song_count} offline",
+                        accent: ui.Color.from_rgb(0xa78bfau32, 1.0),
+                        target_tab: 5u64,
+                        active: s.tab is .OfflineDrives,
+                    },
+                    t,
                 )
             }
             v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
