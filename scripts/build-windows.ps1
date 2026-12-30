@@ -144,9 +144,9 @@ function Ensure-Blood {
             }
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             $tmpScript = Join-Path $env:TEMP "blood-install-$BloodPin.ps1"
-            Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$BloodPin/tools/install/install.ps1" -OutFile $tmpScript
+            Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$BloodPin/tools/install/install.ps1" -OutFile $tmpScript | Out-Null
             try {
-                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmpScript -Version $BloodPin
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmpScript -Version $BloodPin | Out-Host
                 if ($LASTEXITCODE -ne 0) {
                     throw "Blood installer failed with exit code $LASTEXITCODE"
                 }
@@ -178,7 +178,7 @@ function Ensure-Blood {
         throw "Expected Blood v$BloodPin, but '$($bloodCmd.Source)' reported '$ver'."
     }
     Write-Host "Using $ver ($($bloodCmd.Source))"
-    return $bloodCmd.Source
+    return [string]$bloodCmd.Source
 }
 
 function Find-Iscc {
