@@ -14,7 +14,7 @@ pub fn main() -> u8 {
         if !(action is .LaunchGui) {
             return run_cli_action(move action)
         }
-        let state = init_app_state_deferred()
+        let state = init_app_state([])
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         let opened = false

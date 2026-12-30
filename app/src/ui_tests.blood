@@ -57,14 +57,23 @@ test "headless UI renders, switches tabs and history mode, confirms clean, and r
 
         let dirs: Vec<str> = ["/vdj"]
         let state = vdj_cleaner.init_app_state(move dirs)
-        assert state.report.missing_count == 1u64
-        assert state.plan.db_remove_count == 1u64
-        assert state.plan.history_remove_count == 1u64
-
         let scene = ui.Scene.open<vdj_cleaner.Msg>(256u64, 1180.0, 780.0)
         scene.prefer(.Instant)
         let shell = ui.Window.headless(.Dark)
         let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        ui.dispatch_with(mut scene, mut state, .StartInitialScan, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        let guard: u64 = 0u64
+        while state.work.active && guard < 100u64 {
+            let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+            let wtok = state.work.token
+            ui.dispatch_with(mut scene, mut state, .StepWork(wtok), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+            guard += 1u64
+        }
+        assert !state.work.active
+        assert state.report.missing_count == 1u64
+        assert state.plan.db_remove_count == 1u64
+        assert state.plan.history_remove_count == 1u64
 
         ui.dispatch_with(mut scene, mut state, .SelectTab(1u64), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
         assert state.tab is .Missing
@@ -82,7 +91,7 @@ test "headless UI renders, switches tabs and history mode, confirms clean, and r
         ui.dispatch_with(mut scene, mut state, .ExecuteClean, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
         assert state.modal is .None
         assert state.work.active
-        let guard: u64 = 0u64
+        guard = 0u64
         while state.work.active && guard < 100u64 {
             let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
             let wtok = state.work.token
@@ -135,6 +144,17 @@ test "scan databases modal runs deep scan steps, stops early keeping findings, a
         let scene = ui.Scene.open<vdj_cleaner.Msg>(256u64, 1180.0, 780.0)
         scene.prefer(.Instant)
         let shell = ui.Window.headless(.Dark)
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+
+        ui.dispatch_with(mut scene, mut state, .StartInitialScan, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+        let guard: u64 = 0u64
+        while state.work.active && guard < 100u64 {
+            let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
+            let wtok = state.work.token
+            ui.dispatch_with(mut scene, mut state, .StepWork(wtok), vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
+            guard += 1u64
+        }
+        assert !state.work.active
 
         // Stage 1: Configure (Quick default -> switch to Deep)
         ui.dispatch_with(mut scene, mut state, .OpenScanModal, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
@@ -171,7 +191,7 @@ test "scan databases modal runs deep scan steps, stops early keeping findings, a
         ui.dispatch_with(mut scene, mut state, .ApplyScannedDbs, vdj_cleaner.draw_app, { mut st, move m, move c => step_on(mut st, move m, move c) })
         assert state.modal is .None
         assert state.work.active
-        let guard: u64 = 0u64
+        guard = 0u64
         while state.work.active && guard < 100u64 {
             let _ = scene.step_with(state, mut shell, ui.OutlineText {}, vdj_cleaner.draw_app)
             let wtok = state.work.token
@@ -194,7 +214,7 @@ test "deferred startup scan and quick scan modal render live progress bars until
         vdj_core.PlatformProbe.Mock(vdj_core.drive_bit('C'), false),
         vdj_cleaner.MockDesktopBridge,
     } {
-        let state = vdj_cleaner.init_app_state_deferred()
+        let state = vdj_cleaner.init_app_state([])
         assert state.needs_initial_scan
         assert state.work.active
         assert state.work.indeterminate

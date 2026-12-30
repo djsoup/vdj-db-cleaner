@@ -310,57 +310,18 @@ pub fn recompute_plan(mut s: AppState) {
     s.plan = vdj_core.build_plan(s.report, s.options, s.deselected_songs, s.deselected_lists)
 }
 
-/// Initializes `AppState` synchronously by scanning discovered VirtualDJ directories (used by tests).
-pub fn init_app_state(move extra_dirs: Vec<str>) -> AppState needs { std.sys.Env, std.sys.Fs, vdj_core.PlatformProbe } {
+/// Initializes `AppState` immediately so the desktop window renders a live progress bar before the first scan runs.
+pub fn init_app_state(move extra_dirs: Vec<str>) -> AppState needs { std.sys.Env, std.sys.Fs } {
     let has_override = extra_dirs.len() > 0u64
     let settings = if has_override {
         vdj_core.AppSettings.defaults()
     } else {
         vdj_core.load_settings()
     }
-    let report = if has_override {
-        vdj_core.run_scan(extra_dirs.view_of())
-    } else {
-        vdj_core.run_scan_merged(settings.custom_dirs.view_of())
-    }
     let options = vdj_core.CleanupOptions.defaults()
     if !has_override {
         options.excluded_dbs = settings.excluded_dbs.clone()
     }
-    let deselected_songs = Set.new<u64>()
-    let deselected_lists = Set.new<u64>()
-    let plan = vdj_core.build_plan(report, options, deselected_songs, deselected_lists)
-    let backups = vdj_core.list_backups(vdj_core.backup_root_for(report.primary_home))
-    let status_msg = if report.vdj_running {
-        "VirtualDJ is currently running — close it before cleaning."
-    } else if report.db_files.len() == 0u64 {
-        "No VirtualDJ database found automatically — click Scan Databases... to search."
-    } else {
-        "Scanned ${report.total_songs} songs across ${report.db_files.len()} database(s)."
-    }
-    let status_is_error = report.vdj_running
-    AppState {
-        extra_dirs: move extra_dirs,
-        settings,
-        scan_modal: empty_scan_modal_state(),
-        needs_initial_scan: false,
-        work: empty_work_state(),
-        report,
-        options,
-        deselected_songs,
-        deselected_lists,
-        plan,
-        backups,
-        status_msg,
-        status_is_error,
-    }
-}
-
-/// Initializes `AppState` immediately so the desktop window renders a live progress bar before the first scan runs.
-pub fn init_app_state_deferred() -> AppState needs { std.sys.Env, std.sys.Fs } {
-    let settings = vdj_core.load_settings()
-    let options = vdj_core.CleanupOptions.defaults()
-    options.excluded_dbs = settings.excluded_dbs.clone()
     let work = WorkState {
         active: true,
         title: "Scanning VirtualDJ Library",
@@ -375,7 +336,7 @@ pub fn init_app_state_deferred() -> AppState needs { std.sys.Env, std.sys.Fs } {
         job: .Idle,
     }
     AppState {
-        extra_dirs: [],
+        extra_dirs: move extra_dirs,
         settings,
         scan_modal: empty_scan_modal_state(),
         needs_initial_scan: true,
