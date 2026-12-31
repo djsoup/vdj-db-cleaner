@@ -27,6 +27,13 @@
 .PARAMETER Dev
     Build with `--dev` (faster unoptimized build for local iteration).
 
+.PARAMETER Install
+    After building (and optional -SmokeTest), install locally to %LOCALAPPDATA%\Programs\VDJ DB Cleaner
+    with Start Menu shortcuts and Windows Installed Apps registration (via scripts\install-local.ps1).
+
+.PARAMETER DesktopShortcut
+    When used with -Install, also create a shortcut on the user's Desktop.
+
 .PARAMETER OutDir
     Output directory for artifacts (default: dist).
 #>
@@ -38,6 +45,8 @@ param(
     [switch]$SkipInstaller,
     [switch]$SmokeTest,
     [switch]$Dev,
+    [switch]$Install,
+    [switch]$DesktopShortcut,
     [string]$OutDir = "dist"
 )
 
@@ -220,9 +229,10 @@ function Invoke-SmokeTest([string]$ExePath) {
         }
 
         $dbPath = Join-Path $vdj "database.xml"
+        $pad = " " * 100000
         $dbOrig = @"
 <?xml version="1.0" encoding="UTF-8"?>
-<VirtualDJ_Database Version="2026">
+<VirtualDJ_Database Version="2026">$pad
   <Song FilePath="$liveTrack" Flag="0">
     <Tags Author="DJ Soup" Title="Keep Me" />
     <Poi Pos="2.500000" Type="cue" Name="Drop" Num="1" />
@@ -257,6 +267,7 @@ function Invoke-SmokeTest([string]$ExePath) {
         Write-Host $cleanOut
 
         $dbAfter = [System.IO.File]::ReadAllText($dbPath, $utf8NoBom)
+        if ($dbAfter.Length -ge 4096) { throw "Space padding was not compacted (database.xml length was $($dbAfter.Length) bytes)!" }
         if ($dbAfter -notmatch "keep\.mp3" -or $dbAfter -notmatch 'Poi Pos="2\.500000"') { throw "Live track or Poi cue was lost!" }
         if ($dbAfter -match "missing\.mp3") { throw "Missing track was not removed!" }
         if ($dbAfter -match "hidden\.mp3") { throw "Hidden Flag=1 track was not removed!" }
@@ -282,7 +293,7 @@ function Invoke-SmokeTest([string]$ExePath) {
         if ([System.IO.File]::ReadAllText($folderPath, $utf8NoBom) -cne $folderOrig) { throw "Restored Crate.vdjfolder differs from original!" }
         if ([System.IO.File]::ReadAllText($histPath, $utf8NoBom) -cne $histOrig) { throw "Restored History .m3u differs from original!" }
 
-        Write-Host "Smoke test PASSED: scan, clean, Poi preservation, offline drive guard, and byte-exact restore verified!" -ForegroundColor Green
+        Write-Host "Smoke test PASSED: scan, clean, padding compaction, Poi preservation, offline drive guard, and byte-exact restore verified!" -ForegroundColor Green
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -316,6 +327,11 @@ try {
         Write-Step "Running blood test"
         & $BloodExe test
         if ($LASTEXITCODE -ne 0) { throw "blood test failed ($LASTEXITCODE)" }
+    }
+
+    $IconPath = Join-Path $RepoRoot "app\assets\vdj-db-cleaner.ico"
+    if (-not (Test-Path -LiteralPath $IconPath)) {
+        throw "Application icon missing at '$IconPath'. Run 'python scripts\generate-assets.py' to regenerate it."
     }
 
     $ExePath = Join-Path $PortableDir "vdj-db-cleaner.exe"
@@ -366,6 +382,17 @@ try {
 
     if ($SmokeTest) {
         Invoke-SmokeTest -ExePath $ExePath
+    }
+
+    if ($Install) {
+        $InstallScript = Join-Path $RepoRoot "scripts\install-local.ps1"
+        if (-not (Test-Path -LiteralPath $InstallScript)) {
+            throw "Local installer script not found at '$InstallScript'."
+        }
+        $installArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallScript, "-ExePath", $ExePath, "-Version", $Version)
+        if ($DesktopShortcut) { $installArgs += "-DesktopShortcut" }
+        & powershell.exe @installArgs
+        if ($LASTEXITCODE -ne 0) { throw "install-local.ps1 failed ($LASTEXITCODE)" }
     }
 
     Write-Step "Build complete!"

@@ -26,7 +26,7 @@ Built entirely on your own Windows machine — outputs both a **portable `.zip`*
   - **Prune Dead** *(default)*: removes dead entries (and their paired `#EXTVDJ:` / `#EXTINF:` lines) from `History\**\*.m3u` so deleted tracks cannot reappear.
   - **Tombstone (Keep History)**: preserves your gig History intact while setting `Flag |= 1` on referenced dead entries in `database.xml` so VirtualDJ keeps them hidden from search.
   - **Skip History**: deletes from `database.xml` and lists only, warning how many removed tracks remain in History.
-- **Byte-exact XML & M3U rewriting**: kept `<Song>` blocks (including `<Poi>` hot cues, loops, beatgrids, colors, play counts, and UTF-8 tags) are copied byte-for-byte verbatim. Every rewritten XML file is re-validated before touching disk.
+- **Byte-exact XML & M3U rewriting + padding compaction**: kept `<Song>` blocks (including `<Poi>` hot cues, loops, beatgrids, colors, play counts, and UTF-8 tags) are copied byte-for-byte verbatim. Multi-megabyte blank space runs left behind by VirtualDJ's in-place deletions are automatically compacted outside `<Song>` blocks, and every rewritten XML file is re-validated before touching disk.
 - **VirtualDJ process guard**: detects `virtualdj.exe` / `virtualdj8.exe` / `virtualdj_64.exe` and blocks edits while VirtualDJ is open.
 - **Automatic timestamped backups & 1-click Restore**: every clean creates `<primary_vdj_home>\VDJ-DB-Cleaner-Backups\backup-<timestamp>\manifest.json` with original byte-exact files and restores atomically.
 - **Scan Databases... popup (Quick Scan + Deep Search)**:
@@ -34,7 +34,7 @@ Built entirely on your own Windows machine — outputs both a **portable `.zip`*
   - **Deep Search** lets you pick specific mounted drives or folders, scans non-blockingly with a live spinner/counter and **Stop Scan** (keeping everything found so far), skips system/cache/dev/backup directories (while still scanning `AppData`), avoids symlinks, caps depth at 16, and sniffs `<VirtualDJ_Database` XML headers so unrelated `database.xml` files are ignored.
   - Selected custom folders and excluded databases persist in `%LOCALAPPDATA%\VDJ-DB-Cleaner\settings.json` across launches (with **Reset Saved** to restore defaults).
 - **Live progress bars everywhere**: startup scanning, library audit/rescan, **Scan Databases...** (Quick Scan & Deep Search), **Backup & Clean**, and **Restore Backup** all run incrementally with a live dark-studio progress bar, phase badge, completion percentage/counts, and current file/folder readout so the window stays responsive instead of appearing frozen.
-- **Dark-studio native Windows UI**: built with `pkg/ui`, `ui.app`, and a local Win32 shell bridge in `app/c/` (Win32 + D3D12 + DirectWrite — zero Electron or WebView bloat).
+- **Dark-studio native Windows UI & HiDPI icon**: built with `pkg/ui`, `ui.app`, and a local Win32 shell bridge in `app/c/` (Win32 + D3D12 + DirectWrite — zero Electron or WebView bloat), paired with a 9-size HiDPI `.ico` (`16`–`256` px, 32-bit DIB + PNG).
 
 ---
 
@@ -80,8 +80,33 @@ Or double-click / run `build.bat` (accepts the same PowerShell flags, e.g., `bui
 - `-InstallBlood` — Downloads and installs Blood `v0.0.27` if `blood.exe` is missing
 - `-SkipTests` — Skips `blood test`
 - `-SkipInstaller` — Skips compiling the Inno Setup `.exe`
-- `-SmokeTest` — Runs an isolated synthetic `--scan → --clean → verify → --restore` check in `%TEMP%`
+- `-SmokeTest` — Runs an isolated synthetic `--scan → --clean → verify (including 100 KB space-padding compaction) → --restore` check in `%TEMP%`
 - `-Dev` — Unoptimized `--dev` build for faster iteration
+- `-Install` — After building (and optional `-SmokeTest`), installs locally to `%LOCALAPPDATA%\Programs\VDJ DB Cleaner\` with Start Menu shortcuts and Windows Installed Apps registration
+- `-DesktopShortcut` — When paired with `-Install`, also creates a Desktop shortcut
+
+For example, to build, run tests/smoke-test, and install locally with a Desktop shortcut in one step:
+
+```powershell
+.\build.bat -SmokeTest -Install -DesktopShortcut
+```
+
+### Local Install & Shortcuts (No Inno Setup Required)
+
+If you want Start Menu / Desktop shortcuts and Windows **Installed Apps** registration without installing Inno Setup 6:
+
+```powershell
+# Install the built dist\portable\vdj-db-cleaner.exe (or add -Build to compile first)
+.\install.bat -DesktopShortcut -Launch
+
+# Or build (skipping Inno Setup), install, add a Desktop shortcut, and launch:
+.\install.bat -Build -DesktopShortcut -Launch
+
+# Uninstall cleanly (preserves settings.json and VirtualDJ backups):
+.\install.bat -Uninstall
+```
+
+You can also uninstall anytime from **Windows Settings → Apps → Installed Apps** or the Start Menu **Uninstall VDJ DB Cleaner** shortcut.
 
 ---
 
@@ -122,14 +147,16 @@ vdj-db-cleaner/
 │   └── src/                        # Path utils, discovery, XML/M3U rewriters, analyzer, backup, report, tests
 ├── app/                            # Native Windows GUI + CLI (vdj_cleaner)
 │   ├── package.blood
-│   ├── assets/vdj-db-cleaner.ico   # Multi-res dark-studio Windows icon
-│   ├── c/                          # Win32 kernel32 helper + non-Windows stub
+│   ├── assets/vdj-db-cleaner.ico   # 9-size HiDPI dark-studio Windows icon (16–256 px DIB + PNG)
+│   ├── c/                          # Win32 shell bridge (file dialogs, Explorer, drive/process probes) + non-Windows stub
 │   └── src/                        # WinProbeSys, CLI, state, ui_views, main, headless UI tests
 ├── installer/                      # Per-user Inno Setup 6 script + dark-studio BMP assets
 ├── scripts/
 │   ├── build-windows.ps1           # Local Windows build, packaging & smoke-test script
+│   ├── install-local.ps1           # Per-user local installer/uninstaller & shortcut script (no Inno Setup needed)
 │   └── generate-assets.py          # Reproducible Pillow generator for .ico and .bmp assets
-└── build.bat                       # Convenience wrapper for build-windows.ps1
+├── build.bat                       # Convenience wrapper for scripts\build-windows.ps1
+└── install.bat                     # Convenience wrapper for scripts\install-local.ps1
 ```
 
 ---

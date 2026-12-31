@@ -45,7 +45,10 @@ RestartApplications=no
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
 VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}.0
 VersionInfoCompany={#AppPublisher}
+VersionInfoCopyright=Copyright (c) 2026 {#AppPublisher}
+AppCopyright=Copyright (c) 2026 {#AppPublisher}
 VersionInfoDescription={#AppName} Installer
 VersionInfoProductName={#AppName}
 
@@ -61,9 +64,9 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Comment: "Clean VirtualDJ databases, folders, playlists & history"; AppUserModelID: "DJSoup.VdjDbCleaner"
+Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"; Comment: "Uninstall {#AppName}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Comment: "Clean VirtualDJ databases, folders, playlists & history"; AppUserModelID: "DJSoup.VdjDbCleaner"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
